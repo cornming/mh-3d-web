@@ -307,6 +307,53 @@ export function createWorldScene({ THREE, container, settings, onContextLost, on
   }
   applyGraphicsQuality();
 
+  /* 天候：直接改寫天空、霧與燈光的數值（共用的顏色物件就地修改，天空著色器會自動跟上）。 */
+  const WEATHER_PRESETS = {
+    clear: {
+      zenith: 0x2f5f8f, horizon: 0x9fb0a0, sun: 0xffe2b0, sunDirection: [0.52, 0.62, 0.42],
+      fogNear: 34, fogFar: 150,
+      sunColor: 0xffe6c2, sunIntensity: 1.55,
+      hemiSky: 0xb7cfe6, hemiGround: 0x4a452c, hemiIntensity: 0.82,
+      ambient: 0.16, rimColor: 0x8fb4cf, rimIntensity: 0.3, exposure: 1.0
+    },
+    mist: {
+      zenith: 0x6d7f8c, horizon: 0xaab7b0, sun: 0xf1eee4, sunDirection: [0.38, 0.78, 0.36],
+      fogNear: 12, fogFar: 92,
+      sunColor: 0xe9edf0, sunIntensity: 0.95,
+      hemiSky: 0xc6d4dc, hemiGround: 0x4f5446, hemiIntensity: 0.96,
+      ambient: 0.24, rimColor: 0xb4c4cf, rimIntensity: 0.22, exposure: 1.02
+    },
+    dusk: {
+      zenith: 0x29305a, horizon: 0xd0946a, sun: 0xffa45c, sunDirection: [0.8, 0.22, 0.3],
+      fogNear: 30, fogFar: 140,
+      sunColor: 0xffb07a, sunIntensity: 1.35,
+      hemiSky: 0xd9a487, hemiGround: 0x3a2c25, hemiIntensity: 0.68,
+      ambient: 0.12, rimColor: 0x7d8fd2, rimIntensity: 0.42, exposure: 0.98
+    }
+  };
+
+  function applyWeather(id) {
+    const preset = WEATHER_PRESETS[id] || WEATHER_PRESETS.clear;
+    atmosphere.zenith.setHex(preset.zenith);
+    atmosphere.horizon.setHex(preset.horizon);
+    atmosphere.sun.setHex(preset.sun);
+    atmosphere.sunDirection.set(...preset.sunDirection).normalize();
+    scene.background.copy(atmosphere.horizon);
+    scene.fog.color.copy(atmosphere.horizon);
+    scene.fog.near = preset.fogNear;
+    scene.fog.far = preset.fogFar;
+    sunLight.color.setHex(preset.sunColor);
+    sunLight.intensity = preset.sunIntensity;
+    sunLight.position.copy(atmosphere.sunDirection).multiplyScalar(90).add(sunLight.target.position);
+    hemisphereLight.color.setHex(preset.hemiSky);
+    hemisphereLight.groundColor.setHex(preset.hemiGround);
+    hemisphereLight.intensity = preset.hemiIntensity;
+    ambientLight.intensity = preset.ambient;
+    rimLight.color.setHex(preset.rimColor);
+    rimLight.intensity = preset.rimIntensity;
+    renderer.toneMappingExposure = preset.exposure;
+  }
+
   // 自然獵場地表：遠景基底永久保留，其餘簡易備援裝飾包在 fallbackEnvironment 內，載入正式 GLB 後整組釋放。
   const groundGeo = new THREE.PlaneGeometry(900, 900);
   const groundMat = new THREE.MeshStandardMaterial({
@@ -407,6 +454,7 @@ export function createWorldScene({ THREE, container, settings, onContextLost, on
     registerOccluders,
     updateOccluders,
     applyGraphicsQuality,
+    applyWeather,
     disposeFallbackEnvironment,
     isContextLost: () => contextLost
   };

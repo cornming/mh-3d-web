@@ -88,6 +88,10 @@ export const BOSS_STATUS = Object.freeze({
   roar: Object.freeze(['enraged', '咆哮']),
   telegraph_charge: Object.freeze(['alert', '突進']),
   telegraph_spin: Object.freeze(['alert', '甩尾']),
+  telegraph_leap: Object.freeze(['alert', '飛撲']),
+  leap: Object.freeze(['alert', '飛撲']),
+  telegraph_volley: Object.freeze(['alert', '棘刺']),
+  volley: Object.freeze(['alert', '棘刺']),
   cooldown: Object.freeze(['opening', '破綻']),
   stagger: Object.freeze(['down', '倒地'])
 });

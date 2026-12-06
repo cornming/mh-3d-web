@@ -1,4 +1,4 @@
-import { ASSET_METADATA, GAME, assetUrl } from './constants.mjs';
+import { ARENA, ASSET_METADATA, GAME, assetUrl } from './constants.mjs';
 import { batchMeshes } from './mesh-batching.mjs';
 import { STATIC_BATCH, disposeObject3D, occluderKeyOf } from './scene.mjs';
 

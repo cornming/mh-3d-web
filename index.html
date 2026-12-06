@@ -98,6 +98,21 @@
     <symbol id="i-gear" viewBox="0 0 24 24">
       <path fill="currentColor" fill-rule="evenodd" d="M10.5 2h3l.6 2.6 1.7.7 2.3-1.4 2.1 2.1-1.4 2.3.7 1.7 2.5.5v3l-2.5.6-.7 1.7 1.4 2.3-2.1 2.1-2.3-1.4-1.7.7-.6 2.5h-3l-.5-2.5-1.7-.7-2.3 1.4-2.1-2.1 1.4-2.3-.7-1.7L2 13.5v-3l2.6-.5.7-1.7-1.4-2.3L6 3.9l2.3 1.4 1.7-.7zM12 8.4a3.6 3.6 0 1 0 0 7.2 3.6 3.6 0 0 0 0-7.2z"/>
     </symbol>
+    <symbol id="i-dice" viewBox="0 0 24 24">
+      <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 2.8 20.2 7.3v9.4L12 21.2l-8.2-4.5V7.3zM3.8 7.3 12 11.8l8.2-4.5M12 11.8v9.4"/>
+      <circle cx="12" cy="7.2" r="1.15" fill="currentColor"/>
+      <circle cx="7.4" cy="12.4" r="1.1" fill="currentColor"/>
+      <circle cx="8.4" cy="16.4" r="1.1" fill="currentColor"/>
+      <circle cx="15.6" cy="12.6" r="1.1" fill="currentColor"/>
+      <circle cx="16.6" cy="16.2" r="1.1" fill="currentColor"/>
+    </symbol>
+    <symbol id="i-charm" viewBox="0 0 24 24">
+      <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 2.5 18.5 7v6.5c0 3.6-2.9 6.6-6.5 8-3.6-1.4-6.5-4.4-6.5-8V7z"/>
+      <path fill="currentColor" d="M12 7.2 13.5 10.6 17 11l-2.7 2.3.9 3.5-3.2-1.9-3.2 1.9.9-3.5L7 11l3.5-.4z"/>
+    </symbol>
+    <symbol id="i-secret" viewBox="0 0 24 24">
+      <path fill="currentColor" d="M13.6 1.8 5.5 13.2h5.2l-1.9 9 9.7-12.6h-5.6z"/>
+    </symbol>
     <symbol id="i-sound" viewBox="0 0 24 24">
       <path fill="currentColor" d="M3.5 9.2h3.7l5.3-4.4v14.4l-5.3-4.4H3.5z"/>
       <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15.8 8.8a4.6 4.6 0 0 1 0 6.4M18.5 6a8.5 8.5 0 0 1 0 12"/>
@@ -196,6 +211,11 @@
       <span class="callout__sub" id="callout-sub"></span>
     </div>
 
+    <div class="technique" id="technique-banner" data-secret="false" role="status" aria-live="polite">
+      <span class="technique__tag" id="technique-tag"></span>
+      <strong class="technique__name" id="technique-name"></strong>
+    </div>
+
     <div class="action-strip" aria-hidden="true">
       <div class="combo" id="combo-gauge" data-step="0"><i></i><i></i><i></i></div>
       <div class="charge" id="charge-gauge" data-level="0">
@@ -216,6 +236,16 @@
         </ul>
         <button id="hints-toggle" class="hints__toggle" type="button" aria-expanded="true" aria-controls="hints-list"><kbd class="keycap">H</kbd><span id="hints-toggle-label">收合提示</span></button>
       </aside>
+
+      <section class="secret" id="secret-panel" data-ready="true" aria-label="秘傳奧義">
+        <span class="secret__head">
+          <svg class="icon secret__icon"><use href="#i-secret"/></svg>
+          <span class="secret__tag">秘傳</span>
+          <strong class="secret__name" id="secret-name">天雷斬</strong>
+        </span>
+        <ol class="seq seq--hud" id="secret-keys"></ol>
+        <span class="secret__cooldown" aria-hidden="true"><i></i></span>
+      </section>
 
       <section class="items" aria-label="道具">
         <button class="slot" id="slot-potion" type="button" data-item="potion" aria-label="使用回復藥（E）">
@@ -292,25 +322,51 @@
         <span class="sheet__eyebrow">討伐任務<span class="stars" aria-label="難度三星">★★★</span></span>
         <h2 class="sheet__title" id="quest-title">蒼林的棘冠</h2>
       </header>
-      <dl class="facts">
-        <div><dt>目標</dt><dd>討伐　棘冠甲獸</dd></div>
-        <div><dt>獵場</dt><dd>蒼林・骸骨空地</dd></div>
-        <div><dt>時限</dt><dd>15 分鐘</dd></div>
-        <div><dt>失敗條件</dt><dd>體力耗盡／時間結束</dd></div>
-      </dl>
-      <p class="sheet__note">盤踞在蒼林深處的大型甲獸，會以衝撞與迴旋甩尾驅逐入侵者；負傷後將發出震耳咆哮並陷入狂暴。頭角與尾部可以破壞，切斷尾部能削弱甩尾的範圍。</p>
-      <div class="loadout" role="radiogroup" aria-label="攜帶武器">
-        <span class="loadout__legend">攜帶武器</span>
-        <button class="loadout__card" type="button" role="radio" data-weapon-choice="greatsword" aria-checked="true">
-          <svg class="icon"><use href="#i-greatsword"/></svg>
-          <span class="loadout__text"><strong>大劍</strong><span>一擊沉重，蓄力重斬的威力極高</span></span>
-          <span class="loadout__stats"><span>威力<i data-level="5"></i></span><span>速度<i data-level="2"></i></span></span>
-        </button>
-        <button class="loadout__card" type="button" role="radio" data-weapon-choice="dualblades" aria-checked="false">
-          <svg class="icon"><use href="#i-dualblades"/></svg>
-          <span class="loadout__text"><strong>雙劍</strong><span>出手迅速、耐力消耗低，適合貼身纏鬥</span></span>
-          <span class="loadout__stats"><span>威力<i data-level="3"></i></span><span>速度<i data-level="5"></i></span></span>
-        </button>
+      <div class="quest-board">
+        <div class="quest-board__brief">
+          <dl class="facts">
+            <div><dt>目標</dt><dd id="quest-target">討伐　棘冠甲獸</dd></div>
+            <div><dt>獵場</dt><dd>蒼林・骸骨空地</dd></div>
+            <div><dt>時限</dt><dd>15 分鐘</dd></div>
+            <div><dt>失敗條件</dt><dd>體力耗盡／時間結束</dd></div>
+          </dl>
+          <p class="sheet__note">盤踞在蒼林深處的大型甲獸，會以衝撞、迴旋甩尾、飛撲與背棘齊射驅逐入侵者；負傷後將發出震耳咆哮並陷入狂暴。頭角與尾部可以破壞，切斷尾部能削弱甩尾的範圍。</p>
+          <div class="loadout" role="radiogroup" aria-label="攜帶武器">
+            <span class="loadout__legend">攜帶武器</span>
+            <button class="loadout__card" type="button" role="radio" data-weapon-choice="greatsword" aria-checked="true">
+              <svg class="icon"><use href="#i-greatsword"/></svg>
+              <span class="loadout__text"><strong>大劍</strong><span>一擊沉重，蓄力重斬的威力極高</span></span>
+              <span class="loadout__stats"><span>威力<i data-level="5"></i></span><span>速度<i data-level="2"></i></span></span>
+            </button>
+            <button class="loadout__card" type="button" role="radio" data-weapon-choice="dualblades" aria-checked="false">
+              <svg class="icon"><use href="#i-dualblades"/></svg>
+              <span class="loadout__text"><strong>雙劍</strong><span>出手迅速、耐力消耗低，適合貼身纏鬥</span></span>
+              <span class="loadout__stats"><span>威力<i data-level="3"></i></span><span>速度<i data-level="5"></i></span></span>
+            </button>
+          </div>
+        </div>
+
+        <section class="intel" aria-labelledby="intel-title">
+          <header class="intel__header">
+            <h3 class="intel__title" id="intel-title">狩獵情報</h3>
+            <button class="dice" type="button" data-command="reroll" title="重新抽選天候、個體、秘傳奧義與護石">
+              <svg class="icon"><use href="#i-dice"/></svg><span>重新抽選</span>
+            </button>
+          </header>
+          <dl class="intel__facts">
+            <div><dt>天候</dt><dd><strong id="intel-weather">晴朗</strong><span id="intel-weather-note"></span></dd></div>
+            <div><dt>個體</dt><dd><strong id="intel-monster">標準個體</strong><span id="intel-monster-note"></span></dd></div>
+          </dl>
+          <div class="secret-card">
+            <span class="secret-card__tag"><svg class="icon"><use href="#i-secret"/></svg>本次的秘傳奧義</span>
+            <strong class="secret-card__name" id="intel-secret-name">天雷斬</strong>
+            <ol class="seq seq--card" id="intel-secret-keys" aria-label="輸入順序"></ol>
+            <p class="secret-card__note" id="intel-secret-note"></p>
+          </div>
+          <div class="charms" role="radiogroup" aria-labelledby="charms-legend" id="intel-charms">
+            <span class="charms__legend" id="charms-legend">攜帶護石（三選一）</span>
+          </div>
+        </section>
       </div>
       <footer class="sheet__actions">
         <button class="btn btn--ghost" type="button" data-command="quest-back">返回</button>
@@ -339,6 +395,10 @@
           <div><dt>任務</dt><dd>蒼林的棘冠</dd></div>
           <div><dt>剩餘時間</dt><dd id="pause-time">15:00</dd></div>
           <div><dt>武器</dt><dd id="pause-weapon">大劍</dd></div>
+          <div><dt>個體</dt><dd id="pause-monster">標準個體</dd></div>
+          <div><dt>天候</dt><dd id="pause-weather">晴朗</dd></div>
+          <div><dt>護石</dt><dd id="pause-charm">未攜帶</dd></div>
+          <div class="facts__wide"><dt>秘傳</dt><dd><span id="pause-secret">天雷斬</span><ol class="seq seq--inline" id="pause-secret-keys"></ol></dd></div>
           <div><dt>存檔</dt><dd id="save-status" role="status" aria-live="polite">尚無存檔</dd></div>
         </dl>
       </aside>
@@ -410,10 +470,32 @@
           </ul>
           <h3>狩獵要點</h3>
           <ul class="notes">
-            <li>魔物出招前身體會閃爍，腳下會出現預警圈。</li>
+            <li>魔物出招前身體會閃爍，腳下會出現預警圈；飛撲會在落點、背棘會在著地處亮出圓圈。</li>
             <li>攻擊頭部能造成更高傷害；持續攻擊可使魔物倒地。</li>
             <li>斬味下降會降低傷害，記得找空檔磨刀。</li>
           </ul>
+        </section>
+        <section class="controls-grid__wide">
+          <h3>連技（動作結束前 0.6 秒內接上下一個輸入）</h3>
+          <div class="combo-table">
+            <div>
+              <h4><svg class="icon"><use href="#i-greatsword"/></svg>大劍</h4>
+              <ul class="bindings">
+                <li><span class="keys"><kbd class="keycap keycap--wide">Space</kbd><i class="then"></i><kbd class="keycap">J</kbd></span><span>迴旋斬：翻滾後轉身橫掃一圈</span></li>
+                <li><span class="keys"><kbd class="keycap">J</kbd><i class="then"></i><kbd class="keycap">J</kbd><i class="then"></i><kbd class="keycap">K</kbd></span><span>強蓄斬：重斬多加一段蓄力</span></li>
+                <li><span class="keys"><span class="keycap keycap--wide keycap--perfect">精準迴避</span><i class="then"></i><kbd class="keycap">K</kbd></span><span>會心反擊：直接以滿蓄力出手</span></li>
+              </ul>
+            </div>
+            <div>
+              <h4><svg class="icon"><use href="#i-dualblades"/></svg>雙劍</h4>
+              <ul class="bindings">
+                <li><span class="keys"><kbd class="keycap keycap--wide">Space</kbd><i class="then"></i><kbd class="keycap">J</kbd></span><span>迴避突刺：翻滾後向前突進</span></li>
+                <li><span class="keys"><kbd class="keycap">J</kbd><i class="then"></i><kbd class="keycap">J</kbd><i class="then"></i><kbd class="keycap">K</kbd></span><span>鬼人亂舞：連續六段斬擊</span></li>
+                <li><span class="keys"><span class="keycap keycap--wide keycap--perfect">精準迴避</span><i class="then"></i><kbd class="keycap">J</kbd></span><span>疾風反擊：迴避後立刻三連斬</span></li>
+              </ul>
+            </div>
+          </div>
+          <p class="notes-line">「秘傳奧義」的招式與輸入順序在每次接任務時隨機決定，可在任務看板與畫面右下角查看；施放後需要冷卻。輸入正確的每一步都會有提示音。</p>
         </section>
       </div>
     </div>
@@ -431,6 +513,16 @@
           <span class="setting__label">主音量</span>
           <input type="range" min="0" max="100" step="5" data-setting="masterVolume" data-scale="100">
           <output class="setting__value" data-output="masterVolume"></output>
+        </label>
+        <label class="setting">
+          <span class="setting__label">音樂</span>
+          <input type="range" min="0" max="100" step="5" data-setting="musicVolume" data-scale="100">
+          <output class="setting__value" data-output="musicVolume"></output>
+        </label>
+        <label class="setting">
+          <span class="setting__label">音效</span>
+          <input type="range" min="0" max="100" step="5" data-setting="sfxVolume" data-scale="100">
+          <output class="setting__value" data-output="sfxVolume"></output>
         </label>
         <label class="setting">
           <span class="setting__label">鏡頭靈敏度</span>

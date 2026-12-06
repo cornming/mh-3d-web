@@ -24,12 +24,32 @@ import {
 } from './save-system.mjs';
 import { readSettings, writeSettings } from './settings.mjs';
 import { ProceduralAudio } from './audio.mjs';
+import { MusicDirector } from './music.mjs';
 import { ParticleManager } from './effects.mjs';
+import {
+  HEAVY_VARIANTS,
+  SECRET_STAMINA_COST,
+  TECHNIQUES,
+  getSecretTechnique,
+  matchCombo,
+  pushToken,
+  secretProgress
+} from './combat-moves.mjs';
+import {
+  createHuntVariant,
+  defaultHuntVariant,
+  getCharm,
+  getMonsterVariant,
+  getWeather,
+  monsterMaxHpFor,
+  normalizeHuntVariant,
+  resolveCharmMods
+} from './hunt-variants.mjs';
+import { ATTACK_RANGES, chooseMonsterAttack } from './monster-ai.mjs';
 import {
   ARENA,
   BOSS_STATUS,
   DODGE_COST,
-  FOCUS_DURATION,
   GAME,
   MONSTER_BODY,
   POTION_HEAL,
@@ -101,6 +121,9 @@ const audio = new ProceduralAudio({
   onStatus: (message) => hud.toast(message, { icon: 'warning', tone: 'calm', duration: 5200 })
 });
 audio.setMasterVolume(settings.masterVolume);
+audio.setMusicVolume(settings.musicVolume);
+audio.setSfxVolume(settings.sfxVolume);
+const music = new MusicDirector(audio);
 
 let needsStaticRender = true;
 
@@ -231,6 +254,96 @@ monsterWarningRing.rotation.x = -Math.PI / 2;
 monsterWarningRing.position.y = 0.08;
 monsterGroup.add(monsterWarningRing);
 
+/* ---------- 飛撲落點預警與棘刺齊射（放在世界座標，不跟著魔物移動） ---------- */
+const LEAP_DURATION = 0.78;
+const LEAP_HEIGHT = 7.5;
+const SPIKE_FLIGHT = 0.82;
+const SPIKE_RADIUS = 1.9;
+const SPIKE_COLOR = 0xb26cff;
+
+// 落點預警：用一般混色（疊加混色在明亮草地上會被洗成白色），色碼先轉成線性色彩，
+// 並略高於地面、加上深度偏移，避免被起伏的地表吃掉一半。
+const GROUND_MARKER_Y = 0.22;
+
+function createGroundMarker(hexColor, fillOpacity) {
+  const color = new THREE.Color(hexColor);
+  if (typeof color.convertSRGBToLinear === 'function') color.convertSRGBToLinear();
+  const markerMaterial = () => new THREE.MeshBasicMaterial({
+    color,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    fog: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -4
+  });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.88, 1, 64), markerMaterial());
+  const fill = new THREE.Mesh(new THREE.CircleGeometry(0.88, 48), markerMaterial());
+  ring.renderOrder = 2;
+  fill.renderOrder = 1;
+  ring.add(fill);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = GROUND_MARKER_Y;
+  ring.visible = false;
+  ring.userData.fill = fill;
+  ring.userData.fillOpacity = fillOpacity;
+  return ring;
+}
+
+function setGroundMarkerOpacity(marker, opacity) {
+  marker.material.opacity = opacity;
+  marker.userData.fill.material.opacity = opacity * marker.userData.fillOpacity;
+}
+
+const leapMarker = createGroundMarker(0xff7043, 0.32);
+scene.add(leapMarker);
+
+const spikeGeometry = new THREE.ConeGeometry(0.2, 1.6, 6);
+spikeGeometry.rotateX(Math.PI / 2); // 尖端朝 +Z，配合 lookAt 指向飛行方向
+const spikeMaterial = new THREE.MeshStandardMaterial({
+  color: 0x3b2c45,
+  emissive: 0x5a1e7a,
+  emissiveIntensity: 0.8,
+  roughness: 0.45
+});
+const spikePool = [];
+const activeSpikes = [];
+// 同一輪齊射最多命中一次；精準迴避任何一根就能躲開整輪
+const spikeVolley = { hasDealtDamage: false };
+const spikeLookAhead = new THREE.Vector3();
+
+function acquireSpike() {
+  let spike = spikePool.pop();
+  if (!spike) {
+    spike = {
+      mesh: new THREE.Mesh(spikeGeometry, spikeMaterial),
+      marker: createGroundMarker(SPIKE_COLOR, 0.38),
+      from: new THREE.Vector3(),
+      to: new THREE.Vector3(),
+      delay: 0,
+      elapsed: 0
+    };
+  }
+  spike.mesh.visible = false;
+  spike.marker.visible = true;
+  scene.add(spike.mesh);
+  scene.add(spike.marker);
+  return spike;
+}
+
+function releaseSpike(spike) {
+  scene.remove(spike.mesh);
+  scene.remove(spike.marker);
+  spike.marker.visible = false;
+  spikePool.push(spike);
+}
+
+function clearSpikes() {
+  while (activeSpikes.length > 0) releaseSpike(activeSpikes.pop());
+}
+
 let lastWeaponEmissive = -1;
 function setWeaponEmissive(hexColor) {
   if (hexColor === lastWeaponEmissive) return;
@@ -307,7 +420,8 @@ function setWeaponMode(mode) {
     return;
   }
   equipWeapon(mode);
-  audio.playUiConfirm();
+  audio.playWeaponSwap();
+  comboHistory.length = 0;
   hud.weaponSwapped();
   hud.toast(`換上${WEAPON_PROFILES[mode].label}`, { icon: 'weapon' });
 }
@@ -505,7 +619,7 @@ const animateMonsterVisual = () => {
   const enraged = monster.isEnraged && alive;
   const pulse = alive ? 1 + Math.sin(simElapsed * (enraged ? 11 : 2.2)) * (enraged ? 0.035 : 0.012) : 1;
   const breathing = alive ? Math.sin(simElapsed * 2.1) * 0.04 : 0;
-  const isMoving = monster.state === 'chase' || monster.state === 'charge';
+  const isMoving = monster.state === 'chase' || monster.state === 'charge' || monster.state === 'leap';
   const gait = isMoving ? Math.sin(simElapsed * (enraged ? 9.5 : 7.0)) : 0;
   const hitReaction = monster.hitFlashTimer > 0
     ? Math.sin(simElapsed * 46) * Math.min(1, monster.hitFlashTimer * 8)
@@ -556,8 +670,9 @@ const updateEnrageAura = (dt) => {
 const updateMonsterTelegraph = (dt) => {
   const isCharge = phase === 'hunting' && monster.state === 'telegraph_charge';
   const isSpin = phase === 'hunting' && monster.state === 'telegraph_spin';
+  const isVolley = phase === 'hunting' && monster.state === 'telegraph_volley';
   const isRoar = phase === 'hunting' && monster.state === 'roar';
-  const isTelegraphing = isCharge || isSpin || isRoar;
+  const isTelegraphing = isCharge || isSpin || isVolley || isRoar;
   const targetOpacity = isTelegraphing ? (monster.isEnraged ? 0.62 : 0.44) : 0;
   monsterWarningRing.material.opacity = THREE.MathUtils.lerp(
     monsterWarningRing.material.opacity,
@@ -571,7 +686,7 @@ const updateMonsterTelegraph = (dt) => {
   }
   monsterWarningRing.visible = true;
 
-  const color = isCharge ? 0xff4d4d : (isSpin ? 0xffa726 : 0xb26cff);
+  const color = isCharge ? 0xff4d4d : (isSpin ? 0xffa726 : (isVolley ? 0xc77dff : 0xb26cff));
   monsterWarningRing.material.color.setHex(color);
   const pulse = 0.97 + Math.sin(simElapsed * (isRoar ? 12 : 18)) * 0.03;
   // 甩尾預警圈對齊實際判定半徑（斷尾 5.8m / 完整 8.2m），避免視覺誤導
@@ -621,13 +736,22 @@ const player = {
   sharpenStrokes: 0,
   sharpenFlashTimer: 0,
   focusTimer: 0,
+  focusDuration: 6,
+  // 連技：technique 為正在施放的招式，heavyVariant 為強化重斬
+  technique: null,
+  techniqueHitIndex: 0,
+  techniqueIsSecret: false,
+  heavyVariant: null,
+  chargeStartTime: 0,
+  secretCooldown: 0,
   knockback: new THREE.Vector3()
 };
 
 const monster = {
   hp: 800,
   maxHp: 800,
-  // chase, telegraph_charge, charge, telegraph_spin, spin, roar, cooldown, stagger, dead
+  // chase, telegraph_charge, charge, telegraph_spin, spin, telegraph_leap, leap,
+  // telegraph_volley, volley, roar, cooldown, stagger, dead
   state: 'chase',
   timer: 1.5,
   isEnraged: false,
@@ -642,8 +766,29 @@ const monster = {
   tailHp: 180,
   isTailBroken: false,
   hasRoared25: false,
-  hasRoared60: false
+  hasRoared60: false,
+  // 出招紀錄（新到舊）、狂暴時的連續衝撞次數，以及飛撲／棘刺齊射的暫存資料
+  recentAttacks: [],
+  chainCharges: 0,
+  leapFrom: new THREE.Vector3(),
+  leapTo: new THREE.Vector3(),
+  leapTelegraph: 1,
+  stepPhase: 0
 };
+
+// 這場狩獵的變異（天候、魔物個體、秘傳奧義、護石）與換算後的倍率
+let huntVariant = defaultHuntVariant();
+let charmMods = resolveCharmMods(null);
+let monsterVariant = getMonsterVariant('standard');
+let secretTechnique = getSecretTechnique(huntVariant.secret.id);
+
+// 連技輸入紀錄與輸入緩衝（動作快結束時先按下的下一招）
+const comboHistory = [];
+// 最多暫存兩個輸入，快速連按「斬、斬、蓄力」也不會吃掉中間那一下
+const bufferedActions = [];
+const INPUT_BUFFER_LIMIT = 2;
+let lastSecretProgress = 0;
+const INPUT_BUFFER_SECONDS = 0.32;
 
 // 單場狩獵的計時與結算統計
 const hunt = normalizeQuestProgress();
@@ -654,9 +799,50 @@ function setPhase(next) {
   phase = next;
   document.body.dataset.phase = next;
   audio.setPaused(next === 'paused' || next === 'loading' || next === 'result');
+  music.setDucked(next === 'paused');
+  if (next !== 'hunting') music.setDanger(false);
   if (next === 'paused' || next === 'result' || next === 'loading') {
     needsStaticRender = true;
   }
+}
+
+/* ---------- 狩獵變異 ---------- */
+/** 套用一組變異：換算魔物與護石倍率，並把天候套到場景上。 */
+function applyHuntVariant(variant) {
+  huntVariant = normalizeHuntVariant(variant);
+  charmMods = resolveCharmMods(huntVariant.charm);
+  monsterVariant = getMonsterVariant(huntVariant.monster);
+  secretTechnique = getSecretTechnique(huntVariant.secret.id);
+  monster.maxHp = monsterMaxHpFor(huntVariant);
+  player.maxHp = 100 + charmMods.maxHp;
+  player.maxPotions = 3 + charmMods.potions;
+  player.focusDuration = charmMods.focusDuration;
+  monsterGroup.scale.setScalar(monsterVariant.scale);
+  world.applyWeather(huntVariant.weather);
+  needsStaticRender = true;
+}
+
+/** 任務看板：抽一組新的變異並更新看板內容。 */
+function rollHuntVariant() {
+  const variant = createHuntVariant();
+  applyHuntVariant(variant);
+  menus.setQuestIntel(describeVariant());
+}
+
+/** 給選單顯示用的變異說明。 */
+function describeVariant() {
+  return {
+    weather: getWeather(huntVariant.weather),
+    monster: monsterVariant,
+    secret: { ...secretTechnique, sequence: huntVariant.secret.sequence },
+    charms: huntVariant.charmChoices.map((id) => getCharm(id)).filter(Boolean),
+    charm: huntVariant.charm || huntVariant.charmChoices[0]
+  };
+}
+
+/** 回到標題時，把場景恢復成標準狀態。 */
+function resetVariantPreview() {
+  applyHuntVariant(defaultHuntVariant());
 }
 
 const remainingQuestSeconds = () => Math.max(0, QUEST_TIME_LIMIT_SECONDS - hunt.elapsed);
@@ -756,9 +942,18 @@ function resetHuntState() {
     pendingHeal: 0,
     sharpenStrokes: 0,
     sharpenFlashTimer: 0,
-    focusTimer: 0
+    focusTimer: 0,
+    technique: null,
+    techniqueHitIndex: 0,
+    techniqueIsSecret: false,
+    heavyVariant: null,
+    chargeStartTime: 0,
+    secretCooldown: 0
   });
   player.knockback.set(0, 0, 0);
+  comboHistory.length = 0;
+  bufferedActions.length = 0;
+  lastSecretProgress = 0;
 
   Object.assign(monster, {
     hp: monster.maxHp,
@@ -769,13 +964,19 @@ function resetHuntState() {
     hasDealtDamage: false,
     staggerBuildUp: 0,
     hitFlashTimer: 0,
-    headHp: 200,
+    headHp: Math.round(200 * monsterVariant.partHp),
     isHeadBroken: false,
-    tailHp: 180,
+    tailHp: Math.round(180 * monsterVariant.partHp),
     isTailBroken: false,
     hasRoared25: false,
-    hasRoared60: false
+    hasRoared60: false,
+    chainCharges: 0,
+    stepPhase: 0
   });
+  monster.recentAttacks.length = 0;
+  clearSpikes();
+  leapMarker.visible = false;
+  resetHuntAudio();
   Object.assign(hunt, normalizeQuestProgress());
 
   eyeLightL.intensity = 0;
@@ -784,6 +985,7 @@ function resetHuntState() {
   monsterGroup.rotation.set(0, 0, 0);
   hunterGroup.position.set(0, 0, 22);
   hunterGroup.rotation.set(0, Math.PI, 0);
+  if (hunterVisual) hunterVisual.rotation.y = 0;
   lastMonsterEmissive = -1;
   lastWeaponEmissive = -1;
   lastBodyEmissive = -1;
@@ -806,12 +1008,13 @@ function resetHuntState() {
 
 function applySaveState(save) {
   if (!save || save.player.hp <= 0 || save.monster.hp <= 0) return false;
+  applyHuntVariant(save.variant);
   resetHuntState();
-  player.hp = save.player.hp;
+  player.hp = Math.min(player.maxHp, save.player.hp);
   player.stamina = save.player.stamina;
   player.sharpness = save.player.sharpness;
-  player.potions = save.player.potions;
-  monster.hp = save.monster.hp;
+  player.potions = Math.min(player.maxPotions, save.player.potions);
+  monster.hp = Math.min(monster.maxHp, save.monster.hp);
   monster.headHp = save.monster.headHp;
   monster.tailHp = save.monster.tailHp;
   monster.isHeadBroken = save.monster.isHeadBroken;
@@ -841,12 +1044,13 @@ function buildSaveState() {
     camera: { yaw: cameraYaw, pitch: cameraPitch },
     stats: gameStats,
     weaponMode,
-    quest: hunt
+    quest: hunt,
+    variant: huntVariant
   });
 }
 
 function describeSave(save) {
-  const monsterPercent = Math.max(1, Math.round((save.monster.hp / monster.maxHp) * 100));
+  const monsterPercent = Math.max(1, Math.round((save.monster.hp / monsterMaxHpFor(save.variant)) * 100));
   const remaining = formatQuestClock(QUEST_TIME_LIMIT_SECONDS - save.quest.elapsed);
   return `獵人 ${Math.ceil(save.player.hp)}｜目標 ${monsterPercent}%｜剩餘 ${remaining}`;
 }
@@ -862,7 +1066,8 @@ function refreshMenuState() {
   menus.setPauseState({
     remainingSeconds: remainingQuestSeconds(),
     weaponMode,
-    hasSave: Boolean(save)
+    hasSave: Boolean(save),
+    intel: { ...describeVariant(), equippedCharm: getCharm(huntVariant.charm) }
   });
   if (!save) menus.setSaveStatus('尚無存檔');
 }
@@ -901,6 +1106,7 @@ function onAssetsReady() {
   refreshMenuState();
   setPhase('title');
   menus.showOnly('title');
+  music.play('title');
 }
 
 function beginIntro(eyebrow) {
@@ -912,13 +1118,16 @@ function beginIntro(eyebrow) {
   hud.callout({
     eyebrow,
     title: GAME.questName,
-    sub: `討伐　${GAME.monsterName}`,
+    sub: `${monsterVariant.id === 'standard' ? '' : `${monsterVariant.label}・`}討伐　${GAME.monsterName}`,
     duration: 2500
   });
   audio.playQuestStart();
+  music.play('hunt', { intensity: 1 });
 }
 
-function startHunt(weapon) {
+function startHunt(weapon, charm) {
+  if (charm !== undefined) huntVariant.charm = getCharm(charm) ? charm : null;
+  applyHuntVariant(huntVariant);
   resetHuntState();
   equipWeapon(weapon);
   beginIntro('QUEST START');
@@ -948,11 +1157,13 @@ function resumeHunt() {
 }
 
 function returnToTitle() {
+  resetVariantPreview();
   resetHuntState();
   equipWeapon(weaponMode);
   refreshMenuState();
   setPhase('title');
   menus.showOnly('title');
+  music.play('title');
 }
 
 function finishHunt(victory, reason) {
@@ -971,20 +1182,24 @@ function finishHunt(victory, reason) {
   clearTimeout(questClearTimer);
   questClearTimer = 0;
 
+  clearSpikes();
+  leapMarker.visible = false;
   if (victory) {
     monster.state = 'dead';
     monster.timer = 0;
     monster.isEnraged = false;
+    monsterGroup.position.y = 0;
     eyeLightL.intensity = 0;
     eyeLightR.intensity = 0;
     audio.playRoar();
+    music.stop();
     questClearTimer = setTimeout(() => {
       questClearTimer = 0;
-      audio.playQuestClear();
+      music.play('victory');
     }, 900);
     hud.callout({ eyebrow: 'TARGET SLAIN', title: '討伐完成', sub: GAME.monsterName, duration: 3300 });
   } else {
-    audio.playQuestFailed();
+    music.play('defeat');
     hud.callout({
       eyebrow: 'QUEST FAILED',
       title: reason === 'timeout' ? '時間結束' : '力盡倒下',
@@ -1013,7 +1228,9 @@ function presentResult() {
     { label: '最大單擊', value: String(hunt.maxHit) },
     { label: '部位破壞', value: `${partsBroken} / 2`, tone: partsBroken === 2 ? 'good' : '' },
     { label: '承受傷害', value: String(hunt.damageTaken), tone: hunt.damageTaken === 0 ? 'good' : (hunt.damageTaken >= 80 ? 'bad' : '') },
-    { label: '回復藥使用', value: String(hunt.potionsUsed), unit: '瓶' }
+    { label: '回復藥使用', value: String(hunt.potionsUsed), unit: '瓶' },
+    { label: '連技發動', value: String(hunt.combosUsed), unit: '次' },
+    { label: '秘傳奧義', value: String(hunt.secretsUsed), unit: '次', tone: hunt.secretsUsed > 0 ? 'good' : '' }
   ];
   const recordItems = [
     ['累計 ', { tag: 'b', text: String(gameStats.victories) }, ' 勝 ', { tag: 'b', text: String(gameStats.defeats) }, ' 敗']
@@ -1021,8 +1238,9 @@ function presentResult() {
   if (records.bestTimeSeconds !== null) {
     recordItems.push(['最快討伐 ', { tag: 'b', text: formatQuestClock(records.bestTimeSeconds) }]);
   }
+  const monsterLabel = monsterVariant.id === 'standard' ? '' : `${monsterVariant.label}・`;
   const reasonText = victory
-    ? `成功討伐${GAME.monsterName}`
+    ? `成功討伐${monsterLabel}${GAME.monsterName}`
     : (reason === 'timeout' ? '未能在時限內完成討伐' : '獵人體力耗盡，被迫撤退');
   setPhase('result');
   menus.showResult({
@@ -1037,8 +1255,21 @@ function presentResult() {
 
 function handleMenuCommand(command, detail) {
   switch (command) {
+    case 'quest-open':
+      rollHuntVariant();
+      break;
+    case 'reroll':
+      audio.playDice();
+      rollHuntVariant();
+      break;
+    case 'charm':
+      if (huntVariant.charmChoices.includes(detail.charm)) huntVariant.charm = detail.charm;
+      break;
+    case 'quest-back':
+      resetVariantPreview();
+      break;
     case 'depart':
-      startHunt(detail.weapon);
+      startHunt(detail.weapon, detail.charm);
       break;
     case 'continue':
       continueHunt();
@@ -1152,9 +1383,9 @@ window.addEventListener('keydown', (e) => {
   if (k === ' ' || k === 'tab') e.preventDefault();
   keys[k] = true;
   if (e.repeat) return;
-  if (k === ' ') triggerDodge();
-  else if (k === 'j') handleLightAttack();
-  else if (k === 'k') startCharge();
+  if (k === ' ') requestAction('dodge');
+  else if (k === 'j') requestAction('light');
+  else if (k === 'k') requestAction('charge');
   else if (k === 'e') usePotion();
   else if (k === 'r') useSharpen();
   else if (k === '1') setWeaponMode('greatsword');
@@ -1166,7 +1397,10 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   const k = e.key.toLowerCase();
   keys[k] = false;
-  if (k === 'k' && player.isCharging) releaseCharge();
+  if (k === 'k') {
+    if (player.isCharging) releaseCharge();
+    else releaseBufferedCharge();
+  }
 });
 
 // 滑鼠改以 pointerType === 'mouse' 過濾，避免觸控合成 mousedown 誤觸斬擊。
@@ -1175,7 +1409,7 @@ canvas.addEventListener('pointerdown', (e) => {
   if (e.pointerType !== 'mouse') return;
   setInputMode('keyboard');
   if (phase !== 'hunting') return;
-  if (e.button === 0 && !player.isCharging) handleLightAttack();
+  if (e.button === 0 && !player.isCharging) requestAction('light');
   if (e.button === 2) isRightMouseDown = true;
 });
 window.addEventListener('pointerup', (e) => {
@@ -1204,13 +1438,15 @@ const touch = createTouchControls({
   surface: canvas,
   isHunting: () => phase === 'hunting',
   onAction: (action) => {
-    if (action === 'light') handleLightAttack();
-    else if (action === 'dodge') triggerDodge();
-    else if (action === 'charge') startCharge();
+    if (action === 'light') requestAction('light');
+    else if (action === 'dodge') requestAction('dodge');
+    else if (action === 'charge') requestAction('charge');
     else if (action === 'lock') toggleLockOn();
   },
   onActionEnd: (action) => {
-    if (action === 'charge') releaseCharge();
+    if (action !== 'charge') return;
+    if (player.isCharging) releaseCharge();
+    else releaseBufferedCharge();
   },
   onLook: (deltaX, deltaY) => rotateCamera(deltaX, deltaY, 0.0058)
 });
@@ -1218,6 +1454,8 @@ const touch = createTouchControls({
 function applySettings() {
   writeSettings(saveStorage, settings);
   audio.setMasterVolume(settings.masterVolume);
+  audio.setMusicVolume(settings.musicVolume);
+  audio.setSfxVolume(settings.sfxVolume);
   hud.applySettings(settings);
   touch.refreshLayout();
   world.applyGraphicsQuality();
@@ -1240,6 +1478,7 @@ bindHudButton('hints-toggle', toggleHints);
 function resetInputState() {
   for (const key of Object.keys(keys)) keys[key] = false;
   isRightMouseDown = false;
+  bufferedActions.length = 0;
   touch.reset();
   if (player.isCharging) {
     player.isCharging = false;
@@ -1251,6 +1490,7 @@ function resetInputState() {
 
 window.addEventListener('blur', resetInputState);
 document.addEventListener('visibilitychange', () => {
+  audio.setHidden(document.hidden);
   if (!document.hidden) return;
   resetInputState();
   // 切到其他分頁時自動暫停，回來不會發現獵人已經倒地
@@ -1266,7 +1506,7 @@ function setLockOn(active) {
 function toggleLockOn() {
   if (phase !== 'hunting' || monster.state === 'dead') return;
   setLockOn(!isLockOn);
-  audio.playUiMove();
+  audio.playLockOn(isLockOn);
 }
 
 function toggleHints() {
@@ -1294,6 +1534,111 @@ function faceActionDirection(preferTarget) {
   }
 }
 
+/* ---------- 輸入緩衝與連技紀錄 ---------- */
+const isChargeHeld = () => Boolean(keys.k) || touch.isHeld('charge');
+
+/** 所有出招輸入的入口：待機時立刻執行，動作中則暫存一小段時間，動作結束就接上。 */
+function requestAction(type) {
+  if (phase !== 'hunting') return;
+  if (player.state === 'idle') {
+    performAction(type);
+    return;
+  }
+  const bufferable = player.state === 'attack_light' || player.state === 'attack_heavy'
+    || player.state === 'dodge' || player.state === 'technique';
+  if (!bufferable) return;
+  const entry = { type, expires: hunt.elapsed + INPUT_BUFFER_SECONDS + Math.max(0, player.timer) };
+  if (bufferedActions.length >= INPUT_BUFFER_LIMIT) bufferedActions[bufferedActions.length - 1] = entry;
+  else bufferedActions.push(entry);
+}
+
+/** 動作中就放開蓄力鍵：輪到它時直接打出未蓄力的重斬（與待機時輕點蓄力鍵相同）。 */
+function releaseBufferedCharge() {
+  bufferedActions.forEach((entry) => {
+    if (entry.type === 'charge') entry.released = true;
+  });
+}
+
+function performAction(type) {
+  if (type === 'light') handleLightAttack();
+  else if (type === 'dodge') triggerDodge();
+  else if (type === 'charge') startCharge();
+}
+
+/** 回到待機時，執行仍在有效期限內的緩衝輸入。 */
+function consumeBufferedAction() {
+  while (bufferedActions.length > 0 && player.state === 'idle') {
+    const { type, expires, released = false } = bufferedActions.shift();
+    if (hunt.elapsed > expires) continue;
+    performAction(type);
+    // 蓄力鍵已經放開：開始蓄力後立刻放出重斬
+    if (type === 'charge' && player.isCharging && (released || !isChargeHeld())) releaseCharge();
+    // 下一個暫存輸入從這個動作結束時重新計時
+    if (bufferedActions.length > 0) {
+      bufferedActions[0].expires = Math.max(
+        bufferedActions[0].expires,
+        hunt.elapsed + Math.max(0, player.timer) + INPUT_BUFFER_SECONDS
+      );
+    }
+    break;
+  }
+}
+
+function recordToken(token, start, end) {
+  pushToken(comboHistory, { token, start, end });
+}
+
+const secretReady = () => player.secretCooldown <= 0;
+
+/** 依這次輸入查詢要觸發的連技（秘傳奧義優先）。 */
+function findCombo(token, startTime) {
+  return matchCombo({
+    history: comboHistory,
+    token,
+    now: startTime,
+    weapon: weaponMode,
+    secret: huntVariant.secret,
+    secretReady: secretReady()
+  });
+}
+
+/** 開始施放連技或秘傳奧義（state = 'technique'）。 */
+function startTechnique(definition, { secret = false, name = definition.label || definition.name } = {}) {
+  player.state = 'technique';
+  player.technique = definition;
+  player.techniqueIsSecret = secret;
+  player.techniqueHitIndex = 0;
+  player.timer = definition.duration;
+  player.actionDuration = definition.duration;
+  player.hasHitThisSwing = false;
+  player.comboTimer = 0;
+  player.comboStep = 0;
+  comboHistory.length = 0;
+  lastSecretProgress = 0;
+  faceActionDirection(true);
+  if (secret) {
+    player.secretCooldown = (definition.cooldown || 20) * charmMods.secretCooldown;
+    hunt.secretsUsed += 1;
+    audio.playTechnique('secret');
+    hud.technique({ name, secret: true });
+    triggerScreenShake(0.4, 0.2);
+  } else {
+    hunt.combosUsed += 1;
+    audio.playTechnique(definition.sfx || 'whirl');
+    hud.technique({ name, secret: false });
+  }
+}
+
+/** 招式需要的耐力不足時拒絕出招。 */
+function spendStamina(cost) {
+  if (player.stamina < cost) {
+    denyStamina();
+    return false;
+  }
+  player.stamina -= cost;
+  return true;
+}
+
 function triggerDodge() {
   if (phase !== 'hunting' || player.state !== 'idle') return;
   if (player.stamina < DODGE_COST) {
@@ -1304,19 +1649,29 @@ function triggerDodge() {
   player.state = 'dodge';
   player.timer = 0.44;
   player.actionDuration = 0.44;
-  player.invincible = 0.38; // 380ms 無敵翻滾幀
+  player.invincible = 0.38 + charmMods.dodgeInvincible; // 翻滾無敵幀
   faceActionDirection(false);
   audio.playRoll();
+  recordToken('D', hunt.elapsed, hunt.elapsed + player.actionDuration);
 }
 
 function handleLightAttack() {
   const profile = WEAPON_PROFILES[weaponMode];
   if (phase !== 'hunting' || player.state !== 'idle') return;
-  if (player.stamina < profile.lightCost) {
-    denyStamina();
+  const now = hunt.elapsed;
+  const combo = findCombo('L', now);
+  if (combo?.kind === 'secret') {
+    if (!spendStamina(SECRET_STAMINA_COST)) return;
+    startTechnique(secretTechnique, { secret: true });
     return;
   }
-  player.stamina -= profile.lightCost;
+  if (combo?.route.technique) {
+    const technique = TECHNIQUES[combo.route.technique];
+    if (!spendStamina(technique.staminaCost)) return;
+    startTechnique(technique, { name: combo.route.name });
+    return;
+  }
+  if (!spendStamina(profile.lightCost)) return;
   player.comboStep = nextComboStep(player.comboStep, player.comboTimer > 0);
   player.comboTimer = profile.lightDuration + 0.45;
   player.state = 'attack_light';
@@ -1325,6 +1680,7 @@ function handleLightAttack() {
   player.hasHitThisSwing = false;
   faceActionDirection(true);
   audio.playSlash(false);
+  recordToken('L', now, now + profile.lightDuration);
 }
 
 function startCharge() {
@@ -1336,8 +1692,16 @@ function startCharge() {
   }
   player.isCharging = true;
   player.chargeTime = 0;
-  player.chargeLevel = getChargeLevel(0);
+  player.chargeStartTime = hunt.elapsed;
   player.state = 'charging';
+  // 大劍「會心反擊」：精準迴避後按住重斬，直接進入第三段蓄力
+  const combo = findCombo('H', hunt.elapsed);
+  if (combo?.kind === 'route' && combo.route.heavy && HEAVY_VARIANTS[combo.route.heavy].startFullCharge) {
+    player.chargeTime = 1.12;
+    audio.playTechnique('counter');
+    hud.technique({ name: combo.route.name, secret: false });
+  }
+  player.chargeLevel = getChargeLevel(player.chargeTime);
   faceActionDirection(true);
 }
 
@@ -1345,11 +1709,42 @@ function releaseCharge() {
   if (phase !== 'hunting' || !player.isCharging) return;
   const profile = WEAPON_PROFILES[weaponMode];
   player.isCharging = false;
+  const startTime = player.chargeStartTime;
+  const combo = findCombo('H', startTime);
+
+  if (combo?.kind === 'secret' && player.stamina >= SECRET_STAMINA_COST) {
+    player.stamina -= SECRET_STAMINA_COST;
+    player.chargeLevel = 1;
+    startTechnique(secretTechnique, { secret: true });
+    return;
+  }
+  if (combo?.kind === 'route' && combo.route.technique) {
+    const technique = TECHNIQUES[combo.route.technique];
+    player.stamina = Math.max(0, player.stamina - technique.staminaCost);
+    player.chargeLevel = 1;
+    startTechnique(technique, { name: combo.route.name });
+    return;
+  }
+
   player.stamina = Math.max(0, player.stamina - profile.chargeCost);
   player.state = 'attack_heavy';
   player.timer = profile.heavyDuration;
   player.actionDuration = profile.heavyDuration;
   player.hasHitThisSwing = false;
+  player.heavyVariant = null;
+  if (combo?.kind === 'route' && combo.route.heavy) {
+    const variant = HEAVY_VARIANTS[combo.route.heavy];
+    player.heavyVariant = variant;
+    player.chargeLevel = Math.min(3, player.chargeLevel + variant.chargeBonus);
+    if (!variant.startFullCharge) {
+      audio.playTechnique('power');
+      hud.technique({ name: variant.label, secret: false });
+    }
+    hunt.combosUsed += 1;
+    comboHistory.length = 0;
+  } else {
+    recordToken('H', startTime, hunt.elapsed + profile.heavyDuration);
+  }
   audio.playSlash(true);
 }
 
@@ -1367,6 +1762,7 @@ function usePotion() {
   player.potions--;
   player.pendingHeal = POTION_HEAL;
   hunt.potionsUsed += 1;
+  comboHistory.length = 0;
   audio.playHeal();
   hud.itemUsed('potion');
 }
@@ -1384,6 +1780,7 @@ function useSharpen() {
   player.actionDuration = 1.5;
   player.sharpenStrokes = 0;
   player.sharpenFlashTimer = 0;
+  comboHistory.length = 0;
   hud.itemUsed('whetstone');
 }
 
@@ -1437,12 +1834,13 @@ function getMonsterSpine() {
   const yaw = monsterGroup.rotation.y;
   const forwardX = Math.sin(yaw);
   const forwardZ = Math.cos(yaw);
+  const scale = monsterVariant.scale;
   const tailZ = monster.isTailBroken ? MONSTER_BODY.severedTailZ : MONSTER_BODY.tailZ;
   const length = MONSTER_BODY.headZ - tailZ;
-  monsterSpine.tail.x = monsterGroup.position.x + forwardX * tailZ;
-  monsterSpine.tail.z = monsterGroup.position.z + forwardZ * tailZ;
-  monsterSpine.head.x = monsterGroup.position.x + forwardX * MONSTER_BODY.headZ;
-  monsterSpine.head.z = monsterGroup.position.z + forwardZ * MONSTER_BODY.headZ;
+  monsterSpine.tail.x = monsterGroup.position.x + forwardX * tailZ * scale;
+  monsterSpine.tail.z = monsterGroup.position.z + forwardZ * tailZ * scale;
+  monsterSpine.head.x = monsterGroup.position.x + forwardX * MONSTER_BODY.headZ * scale;
+  monsterSpine.head.z = monsterGroup.position.z + forwardZ * MONSTER_BODY.headZ * scale;
   monsterSpine.zones.tailUntil = (MONSTER_BODY.tailUntilZ - tailZ) / length;
   monsterSpine.zones.headFrom = (MONSTER_BODY.headFromZ - tailZ) / length;
   return monsterSpine;
@@ -1460,13 +1858,13 @@ function measureMonsterGap() {
     spine.head.x, spine.head.z,
     monsterGapClosest
   );
-  const minDistance = MONSTER_BODY.collisionRadii[spineZone(closest.t, spine.zones)] + 0.6;
+  const minDistance = MONSTER_BODY.collisionRadii[spineZone(closest.t, spine.zones)] * monsterVariant.scale + 0.6;
   return { closest, minDistance, gap: closest.distance - minDistance };
 }
 
 /** 獵人不能穿過魔物的身體：重疊時沿最近點的法線方向推開。 */
 function resolveMonsterCollision() {
-  if (monster.state === 'dead' || player.state === 'down') return;
+  if (monster.state === 'dead' || player.state === 'down' || isMonsterAirborne()) return;
   const { closest, minDistance, gap } = measureMonsterGap();
   if (gap >= 0) return;
   const position = hunterGroup.position;
@@ -1508,6 +1906,13 @@ function updatePlayer(dt) {
   }
   if (player.invincible > 0) player.invincible = Math.max(0, player.invincible - dt);
   if (player.focusTimer > 0) player.focusTimer = Math.max(0, player.focusTimer - dt);
+  if (player.secretCooldown > 0) {
+    player.secretCooldown = Math.max(0, player.secretCooldown - dt);
+    if (player.secretCooldown === 0 && phase === 'hunting') {
+      audio.playSecretReady();
+      hud.secretReady();
+    }
+  }
 
   // 翻滾無敵時胸甲泛藍光
   setHunterBodyEmissive(player.state === 'dodge' && player.invincible > 0 ? 0x2b6f9c : 0x000000);
@@ -1534,7 +1939,7 @@ function updatePlayer(dt) {
   let bodyPitch = 0;
 
   if (player.state === 'idle') {
-    player.stamina = Math.min(player.maxStamina, player.stamina + 24 * dt);
+    player.stamina = Math.min(player.maxStamina, player.stamina + 24 * charmMods.staminaRegen * dt);
     easeWeaponToRest(dt);
     setWeaponEmissive(player.focusTimer > 0 ? 0x2a6a8a : 0x000000);
     if (moveAmount > 0) {
@@ -1544,7 +1949,7 @@ function updatePlayer(dt) {
     }
   } else if (player.state === 'charging') {
     const previousLevel = player.chargeLevel;
-    player.chargeTime = Math.min(1.65, player.chargeTime + dt);
+    player.chargeTime = Math.min(1.65, player.chargeTime + dt * charmMods.chargeSpeed);
     player.chargeLevel = getChargeLevel(player.chargeTime);
     if (player.chargeLevel > previousLevel) {
       audio.playChargeTick(player.chargeLevel);
@@ -1614,6 +2019,7 @@ function updatePlayer(dt) {
       player.sharpenFlashTimer = 0;
       player.state = 'idle';
       setWeaponEmissive(0x000000);
+      audio.playSharpenDone();
       hud.toast('斬味已回復至最佳狀態', { icon: 'edge', tone: 'good' });
     }
   } else if (player.state === 'flinch') {
@@ -1652,15 +2058,24 @@ function updatePlayer(dt) {
     bodyPitch = 0.14 * Math.sin(Math.min(1, progress) * Math.PI);
 
     if (!player.hasHitThisSwing && progress > 0.3 && progress < 0.7) {
-      checkHunterAttackHit(isHeavy, player.chargeLevel, !isHeavy ? [1, 1.08, 1.2][player.comboStep] : 1);
+      const comboMultiplier = isHeavy
+        ? (player.heavyVariant ? player.heavyVariant.damage : 1)
+        : [1, 1.08, 1.2][player.comboStep];
+      checkHunterAttackHit(isHeavy, player.chargeLevel, comboMultiplier);
     }
 
     if (player.timer <= 0) {
       player.state = 'idle';
       player.chargeLevel = 1;
+      player.heavyVariant = null;
       setWeaponEmissive(0x000000);
     }
+  } else if (player.state === 'technique') {
+    rollAngle = 0;
+    bodyPitch = updateTechnique(dt, moveVec, moveAmount);
   }
+
+  if (player.state === 'idle') consumeBufferedAction();
 
   // 身體前後傾：有 GLB 模型時翻滾由模型處理，簡易模型則整個群組一起轉
   if (hunterVisual) {
@@ -1679,77 +2094,99 @@ function updatePlayer(dt) {
    8. 獵人判定命中魔物 (弱點與部位破壞、斬味消耗)
    ============================================================== */
 function checkHunterAttackHit(isHeavy, chargeLevel = 1, comboMultiplier = 1) {
-  if (monster.state === 'dead') return;
   const profile = WEAPON_PROFILES[weaponMode];
   const forward = tempVectors.forward.copy(forwardAxis).applyAxisAngle(upAxis, hunterGroup.rotation.y);
+  const baseDamage = isHeavy
+    ? profile.heavyDamageMin + Math.random() * (profile.heavyDamageMax - profile.heavyDamageMin)
+    : profile.lightDamageMin + Math.random() * (profile.lightDamageMax - profile.lightDamageMin);
+  const hit = applyStrike({
+    x: hunterGroup.position.x + forward.x * profile.strikeOffset,
+    z: hunterGroup.position.z + forward.z * profile.strikeOffset,
+    radius: profile.strikeRadius,
+    baseDamage,
+    isHeavy,
+    chargeMultiplier: isHeavy ? [1, 1.15, 1.35, 1.6][Math.max(1, Math.min(3, chargeLevel))] : 1,
+    comboMultiplier
+  });
+  if (hit) player.hasHitThisSwing = true;
+}
+
+/**
+ * 一次揮擊的命中判定與傷害結算（一般攻擊、連技與秘傳奧義共用）。
+ * 回傳命中資訊，或在未命中時回傳 null。
+ */
+function applyStrike({
+  x, z, radius, baseDamage, isHeavy = false, chargeMultiplier = 1, comboMultiplier = 1,
+  partMultiplier = 1, staggerBonus = 0, sparkColor = null, quiet = false
+}) {
+  if (monster.state === 'dead' || isMonsterAirborne()) return null;
   const spine = getMonsterSpine();
+  const scale = monsterVariant.scale;
   const hit = resolveMonsterHit({
-    strike: {
-      x: hunterGroup.position.x + forward.x * profile.strikeOffset,
-      z: hunterGroup.position.z + forward.z * profile.strikeOffset,
-      radius: profile.strikeRadius
-    },
+    strike: { x, z, radius },
     spine,
     zones: spine.zones,
-    radii: MONSTER_BODY.radii
+    radii: {
+      head: MONSTER_BODY.radii.head * scale,
+      body: MONSTER_BODY.radii.body * scale,
+      tail: MONSTER_BODY.radii.tail * scale
+    }
   });
-  if (!hit) return;
-  player.hasHitThisSwing = true;
+  if (!hit) return null;
 
   // 斬味倍率
   const sharpness = getCurrentSharpness();
-  player.sharpness = Math.max(0, player.sharpness - (isHeavy ? 2.5 : 1.2));
+  player.sharpness = Math.max(0, player.sharpness - (isHeavy ? 2.5 : 1.2) * charmMods.sharpnessDrain);
   const sharpnessAfter = getCurrentSharpness();
   if (sharpnessAfter.name !== sharpness.name) {
     hud.toast(`斬味下降：${sharpnessAfter.name}`, { icon: 'edge', tone: 'danger' });
   }
 
-  const baseDamage = isHeavy
-    ? profile.heavyDamageMin + Math.random() * (profile.heavyDamageMax - profile.heavyDamageMin)
-    : profile.lightDamageMin + Math.random() * (profile.lightDamageMax - profile.lightDamageMin);
-  const chargeMultiplier = isHeavy ? [1, 1.15, 1.35, 1.6][Math.max(1, Math.min(3, chargeLevel))] : 1;
-
-  // 命中部位：頭部為弱點，尾部可被切斷
+  // 命中部位：頭部為弱點，尾部可被切斷；個體不同，肉質也不同
   const hitWeakpoint = hit.zone === 'head';
-  const focusMultiplier = player.focusTimer > 0 ? 1.25 : 1;
+  const focusMultiplier = player.focusTimer > 0 ? charmMods.focusDamage : 1;
+  const zoneMultiplier = hitWeakpoint ? 1.35 * monsterVariant.headDamage : monsterVariant.bodyDamage;
   const finalDamage = calculateAttackDamage({
     baseDamage,
     sharpnessMultiplier: sharpness.mult,
-    weakpointMultiplier: hitWeakpoint ? 1.35 : 1,
+    weakpointMultiplier: zoneMultiplier,
     chargeMultiplier,
-    comboMultiplier: comboMultiplier * focusMultiplier
+    comboMultiplier: comboMultiplier * focusMultiplier * charmMods.damage
   });
+  const partDamage = finalDamage * partMultiplier * charmMods.partDamage;
 
   // 特效位置：命中點往獵人方向退到身體表面
-  const surface = MONSTER_BODY.radii[hit.zone] * 0.85;
+  const surface = MONSTER_BODY.radii[hit.zone] * scale * 0.85;
   const toHunterX = hunterGroup.position.x - hit.point.x;
   const toHunterZ = hunterGroup.position.z - hit.point.z;
   const toHunterLength = Math.hypot(toHunterX, toHunterZ) || 1;
   const hitCenter = tempVectors.hitCenter.set(
     hit.point.x + (toHunterX / toHunterLength) * surface,
-    hit.zone === 'head' ? 2.9 : (hit.zone === 'tail' ? 1.9 : 2.3),
+    (hit.zone === 'head' ? 2.9 : (hit.zone === 'tail' ? 1.9 : 2.3)) * scale,
     hit.point.z + (toHunterZ / toHunterLength) * surface
   );
 
   if (hitWeakpoint) {
-    monster.headHp -= finalDamage;
+    monster.headHp -= partDamage;
     if (monster.headHp <= 0 && !monster.isHeadBroken) {
       monster.isHeadBroken = true;
       syncMonsterPartBreakVisuals();
       particleSystem.spawnHitSparks(headGroup.getWorldPosition(tempVectors.headWorld), 32, true);
       audio.playPartBreak();
+      audio.playMonsterHurt();
       triggerScreenShake(0.9, 0.4);
       hud.partBroken('head');
       hud.callout({ eyebrow: 'PART BROKEN', title: '頭角破壞', duration: 1900 });
     }
   } else if (hit.zone === 'tail' && !monster.isTailBroken) {
-    monster.tailHp -= finalDamage;
+    monster.tailHp -= partDamage;
     if (monster.tailHp <= 0) {
       monster.isTailBroken = true;
       spawnSeveredTail();
       syncMonsterPartBreakVisuals();
       particleSystem.spawnHitSparks(tailGroup.getWorldPosition(tempVectors.tailWorld), 28, true);
       audio.playPartBreak();
+      audio.playMonsterHurt();
       triggerScreenShake(0.9, 0.4);
       hud.partBroken('tail');
       hud.callout({ eyebrow: 'PART SEVERED', title: '尾部切斷', duration: 1900 });
@@ -1758,7 +2195,7 @@ function checkHunterAttackHit(isHeavy, chargeLevel = 1, comboMultiplier = 1) {
 
   const dealt = Math.min(monster.hp, finalDamage);
   monster.hp = Math.max(0, monster.hp - finalDamage);
-  monster.staggerBuildUp += finalDamage;
+  monster.staggerBuildUp += finalDamage + staggerBonus;
   monster.hitFlashTimer = isHeavy ? 0.18 : 0.11;
   hunt.damageDealt += dealt;
   hunt.hits += 1;
@@ -1766,25 +2203,151 @@ function checkHunterAttackHit(isHeavy, chargeLevel = 1, comboMultiplier = 1) {
   if (hitWeakpoint) hunt.weakpointHits += 1;
 
   // 核心打擊反饋：Hitstop (卡肉感) + ScreenShake (震屏) + 火花粒子
-  triggerHitstop(isHeavy ? 0.1 : (hitWeakpoint ? 0.07 : 0.05));
+  triggerHitstop(isHeavy ? 0.1 : (hitWeakpoint ? 0.07 : (quiet ? 0.035 : 0.05)));
   triggerScreenShake(isHeavy ? 0.65 : 0.35, 0.22);
   hud.impactFlash(isHeavy);
-  particleSystem.spawnHitSparks(hitCenter, isHeavy ? 24 : 14, isHeavy || hitWeakpoint);
+  particleSystem.spawnHitSparks(hitCenter, isHeavy ? 24 : 14, isHeavy || hitWeakpoint, sparkColor);
   audio.playHit(isHeavy);
+  if (hitWeakpoint) audio.playWeakpoint();
   spawnFloatingText(hitCenter, String(finalDamage), hitWeakpoint ? 'weak' : (isHeavy ? 'heavy' : 'normal'), 0.9);
 
   if (monster.hp <= 0) {
     finishHunt(true, 'slain');
-    return;
+    return hit;
   }
 
   // 硬直倒地 (Stagger)
   if (monster.staggerBuildUp >= 200 && monster.state !== 'stagger' && monster.state !== 'roar') {
     monster.staggerBuildUp = 0;
+    endLeapIfAirborne();
     monster.state = 'stagger';
     monster.timer = 2.8;
     setMonsterEmissive(0x000000);
+    audio.playMonsterHurt();
+    audio.playMonsterStep(true);
     hud.toast(`${GAME.monsterName}失衡倒地`, { icon: 'down', tone: 'good' });
+  }
+  return hit;
+}
+
+/** 連技／秘傳奧義每一幀的動作：踏步、揮刀姿勢與多段判定。回傳身體前傾角度。 */
+function updateTechnique(dt, moveVec, moveAmount) {
+  const technique = player.technique;
+  if (!technique) {
+    player.state = 'idle';
+    return 0;
+  }
+  player.timer -= dt;
+  const progress = Math.min(1, 1 - Math.max(0, player.timer) / technique.duration);
+  const forward = tempVectors.forward.copy(forwardAxis).applyAxisAngle(upAxis, hunterGroup.rotation.y);
+
+  // 突進距離集中在招式前半段
+  if (technique.lunge > 0 && progress > 0.04 && progress < 0.55) {
+    hunterGroup.position.addScaledVector(forward, (technique.lunge / (technique.duration * 0.51)) * dt);
+  }
+  // 亂舞類招式可以稍微修正方向
+  if (technique.anim === 'flurry' && moveAmount > 0 && !isLockOn) {
+    hunterGroup.rotation.y = lerpAngle(hunterGroup.rotation.y, Math.atan2(moveVec.x, moveVec.z), Math.min(1, 3 * dt));
+  }
+
+  let bodyPitch = 0;
+  const swing = Math.sin(progress * Math.PI);
+  switch (technique.anim) {
+    case 'spin':
+      weaponPivot.rotation.x = THREE.MathUtils.lerp(weaponPivot.rotation.x, Math.PI * 0.5, Math.min(1, 18 * dt));
+      weaponPivot.rotation.z = -0.35;
+      if (hunterVisual) hunterVisual.rotation.y = -Math.PI * 2 * (1 - Math.pow(1 - progress, 2.2));
+      bodyPitch = 0.12 * swing;
+      break;
+    case 'thrust':
+      weaponPivot.rotation.x = THREE.MathUtils.lerp(weaponPivot.rotation.x, Math.PI * 0.48, Math.min(1, 22 * dt));
+      weaponPivot.rotation.z = 0;
+      bodyPitch = 0.28 * swing;
+      break;
+    case 'flurry': {
+      const beat = progress * technique.hits.length * Math.PI;
+      weaponPivot.rotation.x = -Math.PI * 0.25 + Math.sin(beat) * 1.25;
+      weaponPivot.rotation.z = Math.cos(beat) * 0.4;
+      hunterRig.dualHands.forEach((hand, index) => {
+        hand.rotation.z = (index === 0 ? -1 : 1) * 0.5 * Math.sin(beat + index * Math.PI);
+      });
+      if (hunterVisual) hunterVisual.rotation.y = Math.sin(beat * 0.5) * 0.35;
+      bodyPitch = 0.1 + 0.05 * Math.sin(beat);
+      break;
+    }
+    case 'overhead':
+    default:
+      weaponPivot.rotation.x = progress < 0.45
+        ? THREE.MathUtils.lerp(weaponPivot.rotation.x, -Math.PI * 0.85, Math.min(1, 16 * dt))
+        : -Math.PI * 0.85 + Math.PI * 1.75 * Math.min(1, (progress - 0.45) * 3.2);
+      weaponPivot.rotation.z = 0;
+      bodyPitch = progress < 0.45 ? -0.08 : 0.22 * swing;
+      break;
+  }
+  setWeaponEmissive(technique.color ?? 0xffffff);
+
+  // 多段判定
+  while (player.techniqueHitIndex < technique.hits.length && progress >= technique.hits[player.techniqueHitIndex]) {
+    performTechniqueHit(technique, player.techniqueHitIndex);
+    player.techniqueHitIndex += 1;
+    if (phase !== 'hunting') break;
+  }
+
+  if (player.timer <= 0) {
+    player.state = 'idle';
+    player.technique = null;
+    player.techniqueIsSecret = false;
+    if (hunterVisual) hunterVisual.rotation.y = 0;
+    setWeaponEmissive(0x000000);
+  }
+  return bodyPitch;
+}
+
+const techniqueCenter = new THREE.Vector3();
+function performTechniqueHit(technique, index) {
+  const forward = tempVectors.forward.copy(forwardAxis).applyAxisAngle(upAxis, hunterGroup.rotation.y);
+  const offset = technique.around ? 0 : (technique.offset ?? 2);
+  techniqueCenter.set(
+    hunterGroup.position.x + forward.x * offset,
+    0.2,
+    hunterGroup.position.z + forward.z * offset
+  );
+  const secret = player.techniqueIsSecret;
+  const isFinalHit = index === technique.hits.length - 1;
+
+  // 視覺特效：秘傳奧義每一段都有光環，最後一段加上專屬演出
+  if (secret || technique.around) {
+    particleSystem.spawnShockwave(techniqueCenter, technique.radius * 1.4, technique.color ?? 0xffffff);
+  }
+  if (secret && isFinalHit && technique.effect === 'pillar') {
+    particleSystem.spawnPillar(techniqueCenter, technique.color);
+    audio.playThunder();
+    triggerScreenShake(1.1, 0.45);
+  }
+  if (technique.hits.length > 1) audio.playSlash(false);
+
+  const [minDamage, maxDamage] = technique.damage;
+  const hit = applyStrike({
+    x: techniqueCenter.x,
+    z: techniqueCenter.z,
+    radius: technique.radius,
+    baseDamage: minDamage + Math.random() * (maxDamage - minDamage),
+    isHeavy: technique.hits.length === 1,
+    partMultiplier: technique.partMultiplier ?? 1,
+    staggerBonus: (technique.stagger ?? 0) / technique.hits.length,
+    sparkColor: technique.color,
+    quiet: technique.hits.length > 2
+  });
+  if (!hit) return;
+  player.hasHitThisSwing = true;
+  if (technique.heal && isFinalHit) {
+    const healed = Math.min(technique.heal, player.maxHp - player.hp);
+    player.hp = Math.min(player.maxHp, player.hp + technique.heal);
+    if (healed > 0) spawnFloatingText(hunterGroup.position, `+${Math.round(healed)}`, 'heal', 3.2, true);
+  }
+  if (technique.grantsFocus && isFinalHit) {
+    player.focusTimer = player.focusDuration;
+    hud.toast('月輪斬命中，進入會心狀態', { icon: 'target', tone: 'good' });
   }
 }
 
@@ -1792,40 +2355,160 @@ function checkHunterAttackHit(isHeavy, chargeLevel = 1, comboMultiplier = 1) {
 function triggerPerfectDodge() {
   slowMotionTimer = 0.42;
   player.stamina = Math.min(player.maxStamina, player.stamina + 30);
-  player.focusTimer = FOCUS_DURATION;
+  player.focusTimer = player.focusDuration;
   hunt.perfectDodges += 1;
-  audio.playChargeTick(3);
+  // 記下「精準迴避」，翻滾結束後接重斬／斬擊即可發動反擊連技
+  recordToken('P', hunt.elapsed, hunt.elapsed + Math.max(0, player.timer));
+  audio.playPerfectDodge();
   hud.impactFlash(false);
   hud.toast('精準迴避！進入會心狀態', { icon: 'target', tone: 'good', duration: 2600 });
 }
 
 /** 魔物的攻擊判定成立時呼叫：依獵人狀態決定是受傷、被精準迴避，還是暫時無效。 */
-function resolveMonsterAttack(damage) {
-  if (phase !== 'hunting' || monster.hasDealtDamage) return;
+/**
+ * 魔物攻擊判定。attack 記錄這一招是否已經結算過（魔物本體的招式用 monster，
+ * 棘刺齊射另外記錄），翻滾無敵中被打到則算精準迴避。
+ */
+function resolveMonsterAttack(damage, attack = monster) {
+  if (phase !== 'hunting' || attack.hasDealtDamage) return;
   if (player.invincible > 0) {
     if (player.state === 'dodge') {
-      monster.hasDealtDamage = true;
+      attack.hasDealtDamage = true;
       triggerPerfectDodge();
     }
     return;
   }
-  monster.hasDealtDamage = true;
-  damagePlayer(damage);
+  attack.hasDealtDamage = true;
+  damagePlayer(Math.round(damage * monsterVariant.damage));
 }
 
 /* ==============================================================
    9. 魔物 AI 與行為狀態機 (Monster AI, Roar, Enrage)
    ============================================================== */
+const TELEGRAPH_STATES = new Set(['telegraph_charge', 'telegraph_spin', 'telegraph_leap', 'telegraph_volley']);
+const isMonsterAirborne = () => monster.state === 'leap';
+
+/** 被打倒或咆哮時中斷飛撲：落回地面並收起落點預警。 */
+function endLeapIfAirborne() {
+  if (monster.state === 'leap' || monster.state === 'telegraph_leap') {
+    monsterGroup.position.y = 0;
+    monsterGroup.rotation.x = 0;
+  }
+  leapMarker.visible = false;
+}
+
+/** 魔物的腳步聲：步伐相位跨過整數時踩一步。 */
+function advanceMonsterSteps(amount, heavy) {
+  const before = Math.floor(monster.stepPhase);
+  monster.stepPhase += amount;
+  if (Math.floor(monster.stepPhase) !== before) audio.playMonsterStep(heavy);
+}
+
+/** 依出招選擇進入對應的前搖狀態。 */
+function beginMonsterAttack(attack, toHunter) {
+  const telegraph = monsterVariant.telegraph * (monster.isEnraged ? 0.7 : 1);
+  monster.recentAttacks.unshift(attack);
+  monster.recentAttacks.length = Math.min(monster.recentAttacks.length, 3);
+  monster.hasDealtDamage = false;
+  if (attack === 'spin') {
+    monster.state = 'telegraph_spin';
+    monster.timer = 0.7 * telegraph;
+  } else if (attack === 'leap') {
+    monster.state = 'telegraph_leap';
+    monster.timer = 0.95 * telegraph;
+    monster.leapTelegraph = monster.timer;
+    monster.leapTo.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+    clampToArena(monster.leapTo, ARENA.monsterRadius);
+    leapMarker.visible = true;
+    setGroundMarkerOpacity(leapMarker, 0);
+  } else if (attack === 'volley') {
+    monster.state = 'telegraph_volley';
+    monster.timer = 0.8 * telegraph;
+  } else {
+    monster.state = 'telegraph_charge';
+    monster.timer = 0.85 * telegraph;
+    monster.chainCharges = 0;
+    monster.chargeDir.copy(toHunter.lengthSq() > 0 ? toHunter.normalize() : forwardAxis);
+  }
+  audio.playTelegraph(attack, monster.isEnraged);
+}
+
+/** 背棘齊射：一根瞄準獵人，其餘散落在周圍，落地前地面會亮出紫色圓圈。 */
+function launchSpikeVolley() {
+  const count = monster.isEnraged ? 5 : 3;
+  spikeVolley.hasDealtDamage = false;
+  const origin = headGroup.getWorldPosition(tempVectors.headWorld);
+  origin.y = Math.max(origin.y, 3.5);
+  for (let index = 0; index < count; index++) {
+    const spike = acquireSpike();
+    spike.from.copy(origin);
+    if (index === 0) {
+      spike.to.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+    } else {
+      const angle = Math.random() * Math.PI * 2;
+      const distance = 2.8 + Math.random() * 4.6;
+      spike.to.set(
+        hunterGroup.position.x + Math.cos(angle) * distance,
+        0,
+        hunterGroup.position.z + Math.sin(angle) * distance
+      );
+    }
+    clampToArena(spike.to, ARENA.radius - 1);
+    spike.to.y = 0;
+    spike.delay = index * 0.07;
+    spike.elapsed = 0;
+    spike.marker.position.set(spike.to.x, GROUND_MARKER_Y, spike.to.z);
+    spike.marker.scale.setScalar(SPIKE_RADIUS);
+    setGroundMarkerOpacity(spike.marker, 0);
+    activeSpikes.push(spike);
+  }
+  audio.playSpikeVolley(count);
+}
+
+function updateSpikes(dt) {
+  for (let index = activeSpikes.length - 1; index >= 0; index--) {
+    const spike = activeSpikes[index];
+    spike.elapsed += dt;
+    const appear = Math.min(1, spike.elapsed / 0.25);
+    setGroundMarkerOpacity(spike.marker, appear * (0.65 + 0.2 * Math.sin(simElapsed * 24)));
+    const t = (spike.elapsed - spike.delay) / SPIKE_FLIGHT;
+    if (t < 0) continue;
+    if (t >= 1) {
+      tempVectors.hitCenter.set(spike.to.x, 0.4, spike.to.z);
+      particleSystem.spawnShockwave(spike.to, 4.5, SPIKE_COLOR);
+      particleSystem.spawnHitSparks(tempVectors.hitCenter, 6, false, SPIKE_COLOR);
+      audio.playSpikeImpact();
+      const dx = hunterGroup.position.x - spike.to.x;
+      const dz = hunterGroup.position.z - spike.to.z;
+      if (Math.hypot(dx, dz) < SPIKE_RADIUS + 0.45) resolveMonsterAttack(14, spikeVolley);
+      releaseSpike(spike);
+      activeSpikes.splice(index, 1);
+      continue;
+    }
+    // 拋物線軌跡，尖端沿飛行方向
+    const arc = (time) => spikeLookAhead.set(
+      THREE.MathUtils.lerp(spike.from.x, spike.to.x, time),
+      THREE.MathUtils.lerp(spike.from.y, 0.3, time) + Math.sin(time * Math.PI) * 6,
+      THREE.MathUtils.lerp(spike.from.z, spike.to.z, time)
+    );
+    spike.mesh.visible = true;
+    spike.mesh.position.copy(arc(t));
+    spike.mesh.lookAt(arc(Math.min(1, t + 0.03)));
+  }
+}
+
 function updateMonster(dt) {
   animateMonsterVisual();
   updateEnrageAura(dt);
   updateMonsterTelegraph(dt);
+  updateSpikes(dt);
 
   if (monster.state === 'dead') {
     // 討伐完成：側身倒下後不再行動
     monster.timer += dt;
     monsterGroup.rotation.z = THREE.MathUtils.lerp(monsterGroup.rotation.z, 1.3, Math.min(1, 3 * dt));
     monsterGroup.rotation.x = THREE.MathUtils.lerp(monsterGroup.rotation.x, 0, Math.min(1, 6 * dt));
+    monsterGroup.position.y = THREE.MathUtils.lerp(monsterGroup.position.y, 0, Math.min(1, 8 * dt));
     if (monster.hitFlashTimer > 0) {
       monster.hitFlashTimer = Math.max(0, monster.hitFlashTimer - dt);
       setMonsterEmissive(0xffffff);
@@ -1839,6 +2522,7 @@ function updateMonster(dt) {
   if (phase !== 'hunting') {
     monsterGroup.rotation.z = THREE.MathUtils.lerp(monsterGroup.rotation.z, 0, Math.min(1, 6 * dt));
     monsterGroup.rotation.x = THREE.MathUtils.lerp(monsterGroup.rotation.x, 0, Math.min(1, 6 * dt));
+    monsterGroup.position.y = THREE.MathUtils.lerp(monsterGroup.position.y, 0, Math.min(1, 8 * dt));
     if (monster.hitFlashTimer > 0) {
       monster.hitFlashTimer = Math.max(0, monster.hitFlashTimer - dt);
     }
@@ -1849,10 +2533,13 @@ function updateMonster(dt) {
   const toHunter = tempVectors.toHunter.subVectors(hunterGroup.position, monsterGroup.position);
   toHunter.y = 0;
   const dist = toHunter.length();
+  const scale = monsterVariant.scale;
 
-  // 檢查血量觸發憤怒咆哮 (Enrage Roar at 65% and 28% HP)
-  if ((monster.hp <= monster.maxHp * 0.65 && !monster.hasRoared60) ||
-      (monster.hp <= monster.maxHp * 0.28 && !monster.hasRoared25)) {
+  // 體力降到門檻時咆哮並進入狂暴（門檻依個體而異）；飛在空中時等落地
+  const [firstRoar, secondRoar] = monsterVariant.enrage;
+  if (!isMonsterAirborne() && monster.state !== 'stagger' &&
+      ((monster.hp <= monster.maxHp * firstRoar && !monster.hasRoared60) ||
+      (monster.hp <= monster.maxHp * secondRoar && !monster.hasRoared25))) {
     if (!monster.hasRoared60) monster.hasRoared60 = true;
     else monster.hasRoared25 = true;
 
@@ -1873,8 +2560,10 @@ function updateMonster(dt) {
     }
   }
 
-  const speedMult = monster.isEnraged ? 1.35 : 1.0;
+  const speedMult = (monster.isEnraged ? 1.35 : 1.0) * monsterVariant.speed;
+  const heavySteps = monsterVariant.scale > 1.05;
   let targetRoll = 0;
+  let targetPitch = 0;
 
   // 狀態機處理
   if (monster.state === 'roar') {
@@ -1892,21 +2581,21 @@ function updateMonster(dt) {
       const targetAngle = Math.atan2(toHunter.x, toHunter.z);
       monsterGroup.rotation.y = lerpAngle(monsterGroup.rotation.y, targetAngle, Math.min(1, 5 * dt));
       // 逼近到攻擊距離就停步，不會把獵人一路推著走
-      if (dist > 6.6) {
-        monsterGroup.position.addScaledVector(toHunter.normalize(), 7.2 * speedMult * dt);
+      if (dist > 6.6 * scale) {
+        monsterGroup.position.addScaledVector(tempVectors.toBoss.copy(toHunter).normalize(), 7.2 * speedMult * dt);
+        advanceMonsterSteps(dt * 2.6 * speedMult, heavySteps);
       }
     }
 
-    // 距離近時出迴旋甩尾，距離遠出衝撞
-    if (dist < 7.6 && monster.timer <= 0.4) {
-      monster.state = 'telegraph_spin';
-      monster.timer = monster.isEnraged ? 0.45 : 0.7;
-      audio.playTelegraph('spin', monster.isEnraged);
-    } else if (monster.timer <= 0) {
-      monster.state = 'telegraph_charge';
-      monster.timer = monster.isEnraged ? 0.6 : 0.85;
-      monster.chargeDir.copy(toHunter.lengthSq() > 0 ? toHunter.normalize() : forwardAxis);
-      audio.playTelegraph('charge', monster.isEnraged);
+    // 依距離與狂暴狀態隨機出招；近身時較早出手
+    const reach = dist / scale;
+    if ((reach < 7.6 && monster.timer <= 0.4) || monster.timer <= 0) {
+      const attack = chooseMonsterAttack({
+        distance: reach,
+        enraged: monster.isEnraged,
+        recent: monster.recentAttacks
+      });
+      beginMonsterAttack(attack, toHunter);
     }
   } else if (monster.state === 'telegraph_charge') {
     monster.timer -= dt;
@@ -1917,6 +2606,7 @@ function updateMonster(dt) {
       Math.atan2(monster.chargeDir.x, monster.chargeDir.z),
       Math.min(1, 9 * dt)
     );
+    targetPitch = 0.08;
     setMonsterEmissive((Math.floor(monster.timer * 18) % 2 === 0) ? 0xff0000 : 0x000000);
 
     if (monster.timer <= 0) {
@@ -1929,6 +2619,7 @@ function updateMonster(dt) {
   } else if (monster.state === 'charge') {
     monster.timer -= dt;
     monsterGroup.position.addScaledVector(monster.chargeDir, 28 * speedMult * dt);
+    advanceMonsterSteps(dt * 6.5, true);
 
     if (!monster.hasDealtDamage && measureMonsterGap().gap < 0.9) {
       resolveMonsterAttack(32);
@@ -1938,11 +2629,21 @@ function updateMonster(dt) {
     const hitBoundary = clampToArena(monsterGroup.position, ARENA.monsterRadius);
     if (hitBoundary) {
       triggerScreenShake(0.5, 0.25);
-      audio.playFootstep(true);
+      audio.playMonsterStep(true);
     }
     if (monster.timer <= 0 || hitBoundary) {
-      monster.state = 'cooldown';
-      monster.timer = (monster.isEnraged ? 0.6 : 1.3) + (hitBoundary ? 0.5 : 0);
+      // 狂暴時有機會立刻轉身再衝一次
+      if (monster.isEnraged && monster.chainCharges < 1 && Math.random() < 0.6) {
+        monster.chainCharges += 1;
+        monster.state = 'telegraph_charge';
+        monster.timer = 0.5 * monsterVariant.telegraph;
+        monster.hasDealtDamage = false;
+        monster.chargeDir.copy(toHunter.lengthSq() > 0 ? tempVectors.toBoss.copy(toHunter).normalize() : forwardAxis);
+        audio.playTelegraph('charge', true);
+      } else {
+        monster.state = 'cooldown';
+        monster.timer = (monster.isEnraged ? 0.6 : 1.3) + (hitBoundary ? 0.5 : 0);
+      }
     }
   } else if (monster.state === 'telegraph_spin') {
     monster.timer -= dt;
@@ -1959,8 +2660,8 @@ function updateMonster(dt) {
     monster.timer -= dt;
     monsterGroup.rotation.y += (monster.isTailBroken ? 12 : 16) * dt;
 
-    // 若尾巴被切斷，甩尾半徑縮小
-    const spinRadius = monster.isTailBroken ? 5.8 : 8.2;
+    // 若尾巴被切斷，甩尾半徑縮小；體型越大甩得越遠
+    const spinRadius = (monster.isTailBroken ? 5.8 : ATTACK_RANGES.spinReach) * scale;
     const currentDist = hunterGroup.position.distanceTo(monsterGroup.position);
     if (!monster.hasDealtDamage && currentDist < spinRadius) {
       resolveMonsterAttack(monster.isTailBroken ? 18 : 26);
@@ -1969,6 +2670,80 @@ function updateMonster(dt) {
     if (monster.timer <= 0) {
       monster.state = 'cooldown';
       monster.timer = monster.isEnraged ? 0.5 : 1.2;
+    }
+  } else if (monster.state === 'telegraph_leap') {
+    monster.timer -= dt;
+    // 前段持續追蹤獵人位置，最後 35% 鎖定落點，留給獵人閃避的時間
+    if (monster.timer > monster.leapTelegraph * 0.35) {
+      monster.leapTo.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+      clampToArena(monster.leapTo, ARENA.monsterRadius);
+    }
+    monsterGroup.rotation.y = lerpAngle(
+      monsterGroup.rotation.y,
+      Math.atan2(monster.leapTo.x - monsterGroup.position.x, monster.leapTo.z - monsterGroup.position.z),
+      Math.min(1, 8 * dt)
+    );
+    targetPitch = 0.16;
+    setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? 0xff7043 : 0x000000);
+    const leapRadius = ATTACK_RANGES.leapRadius * scale;
+    leapMarker.position.set(monster.leapTo.x, GROUND_MARKER_Y, monster.leapTo.z);
+    leapMarker.scale.setScalar(leapRadius * (0.96 + Math.sin(simElapsed * 18) * 0.04));
+    setGroundMarkerOpacity(leapMarker, Math.min(0.85, leapMarker.material.opacity + dt * 3));
+
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'leap';
+      monster.timer = LEAP_DURATION;
+      monster.hasDealtDamage = false;
+      monster.leapFrom.copy(monsterGroup.position);
+      audio.playLeapLaunch();
+      audio.playWingWhoosh(monster.isEnraged);
+    }
+  } else if (monster.state === 'leap') {
+    monster.timer -= dt;
+    const t = Math.min(1, 1 - Math.max(0, monster.timer) / LEAP_DURATION);
+    const eased = t * t * (3 - 2 * t);
+    monsterGroup.position.x = THREE.MathUtils.lerp(monster.leapFrom.x, monster.leapTo.x, eased);
+    monsterGroup.position.z = THREE.MathUtils.lerp(monster.leapFrom.z, monster.leapTo.z, eased);
+    monsterGroup.position.y = Math.sin(t * Math.PI) * LEAP_HEIGHT;
+    monsterGroup.rotation.x = THREE.MathUtils.lerp(-0.35, 0.28, t);
+    targetPitch = monsterGroup.rotation.x;
+    setGroundMarkerOpacity(leapMarker, 0.7 + Math.sin(simElapsed * 26) * 0.15);
+
+    if (monster.timer <= 0) {
+      monsterGroup.position.copy(monster.leapTo);
+      monsterGroup.position.y = 0;
+      leapMarker.visible = false;
+      const leapRadius = ATTACK_RANGES.leapRadius * scale;
+      particleSystem.spawnShockwave(monster.leapTo, leapRadius * 1.7, 0xff7043);
+      triggerScreenShake(1.0, 0.45);
+      audio.playLeapImpact();
+      const dx = hunterGroup.position.x - monster.leapTo.x;
+      const dz = hunterGroup.position.z - monster.leapTo.z;
+      if (Math.hypot(dx, dz) < leapRadius) resolveMonsterAttack(30);
+      // 落地後的硬直比其他招式長，是反擊的好時機
+      monster.state = 'cooldown';
+      monster.timer = monster.isEnraged ? 0.9 : 1.6;
+    }
+  } else if (monster.state === 'telegraph_volley') {
+    monster.timer -= dt;
+    if (dist > 0.2) {
+      monsterGroup.rotation.y = lerpAngle(monsterGroup.rotation.y, Math.atan2(toHunter.x, toHunter.z), Math.min(1, 6 * dt));
+    }
+    targetPitch = -0.3;
+    setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? SPIKE_COLOR : 0x000000);
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'volley';
+      monster.timer = 0.55;
+      launchSpikeVolley();
+    }
+  } else if (monster.state === 'volley') {
+    monster.timer -= dt;
+    targetPitch = -0.12;
+    if (monster.timer <= 0) {
+      monster.state = 'cooldown';
+      monster.timer = monster.isEnraged ? 0.7 : 1.3;
     }
   } else if (monster.state === 'cooldown') {
     monster.timer -= dt;
@@ -1986,23 +2761,27 @@ function updateMonster(dt) {
   }
 
   monsterGroup.rotation.z = THREE.MathUtils.lerp(monsterGroup.rotation.z, targetRoll, Math.min(1, 8 * dt));
+  if (monster.state !== 'roar' && monster.state !== 'leap') {
+    monsterGroup.rotation.x = THREE.MathUtils.lerp(monsterGroup.rotation.x, targetPitch, Math.min(1, 8 * dt));
+  }
 
   if (monster.hitFlashTimer > 0) {
     monster.hitFlashTimer = Math.max(0, monster.hitFlashTimer - dt);
     setMonsterEmissive(0xffffff);
-  } else if (monster.state !== 'telegraph_charge' && monster.state !== 'telegraph_spin') {
+  } else if (!TELEGRAPH_STATES.has(monster.state)) {
     setMonsterEmissive(monster.isEnraged ? 0x3a002d : 0x000000);
   }
 
   // 獵場邊界
-  clampToArena(monsterGroup.position, ARENA.monsterRadius);
+  if (!isMonsterAirborne()) clampToArena(monsterGroup.position, ARENA.monsterRadius);
 }
 
 function triggerMonsterRoar() {
+  endLeapIfAirborne();
   monster.state = 'roar';
   monster.timer = 1.6;
   monster.isEnraged = true;
-  monster.enrageTimer = 18.0; // 憤怒 18 秒
+  monster.enrageTimer = monsterVariant.enrageDuration;
 
   audio.playRoar();
   audio.playEnragePulse();
@@ -2041,6 +2820,12 @@ function damagePlayer(amount) {
   player.pendingHeal = 0;
   player.sharpenFlashTimer = 0;
   player.focusTimer = 0;
+  player.technique = null;
+  player.techniqueIsSecret = false;
+  player.heavyVariant = null;
+  comboHistory.length = 0;
+  bufferedActions.length = 0;
+  if (hunterVisual) hunterVisual.rotation.y = 0;
   setWeaponEmissive(0x000000);
 
   if (player.hp <= 0) {
@@ -2138,6 +2923,74 @@ function updateCamera(dt) {
 }
 
 /* ==============================================================
+   10.5 狩獵中的聲音導演：魔物方位、配樂強度、瀕死心跳、時限提醒
+   ============================================================== */
+let heartbeatTimer = 0;
+let lastWarnedSecond = -1;
+let calmMusicTimer = 0;
+let musicIntensity = 1;
+
+function resetHuntAudio() {
+  heartbeatTimer = 0;
+  lastWarnedSecond = -1;
+  calmMusicTimer = 0;
+  musicIntensity = 1;
+  music.setDanger(false);
+}
+
+function updateHuntAudio(dt) {
+  // 魔物的聲音跟著牠在畫面中的方位左右移動，距離越遠越小聲
+  const dx = monsterGroup.position.x - hunterGroup.position.x;
+  const dz = monsterGroup.position.z - hunterGroup.position.z;
+  const distance = Math.hypot(dx, dz);
+  audio.setMonsterSpatial(Math.sin(bearingToMonster()) * 0.75, 1 / (1 + Math.max(0, distance - 8) * 0.05));
+
+  // 配樂強度：1 警戒、2 交戰、3 狂暴；往下降要先維持幾秒，避免來回切換
+  let wanted = 1;
+  if (monster.isEnraged) wanted = 3;
+  else if (distance < 24 || TELEGRAPH_STATES.has(monster.state) || player.state === 'technique') wanted = 2;
+  if (wanted >= musicIntensity) {
+    musicIntensity = wanted;
+    calmMusicTimer = 0;
+  } else {
+    calmMusicTimer += dt;
+    if (calmMusicTimer > 4) {
+      musicIntensity = wanted;
+      calmMusicTimer = 0;
+    }
+  }
+  music.setIntensity(musicIntensity);
+
+  // 體力低於三成：配樂變悶、心跳聲越來越急
+  const hpRatio = player.hp / player.maxHp;
+  const danger = player.hp > 0 && hpRatio <= 0.3;
+  music.setDanger(danger);
+  if (danger) {
+    heartbeatTimer -= dt;
+    if (heartbeatTimer <= 0) {
+      audio.playHeartbeat();
+      heartbeatTimer = 0.62 + hpRatio * 1.2;
+    }
+  } else {
+    heartbeatTimer = 0;
+  }
+
+  // 剩餘時間：最後一分鐘每十秒提醒，最後十秒每秒提醒
+  const remaining = Math.ceil(remainingQuestSeconds());
+  if (remaining !== lastWarnedSecond) {
+    lastWarnedSecond = remaining;
+    if (remaining > 0 && remaining <= 10) audio.playTimerWarning(true);
+    else if (remaining > 0 && remaining <= 60 && remaining % 10 === 0) audio.playTimerWarning(false);
+  }
+
+  // 秘傳奧義：輸入對了一步就響一聲，提示玩家正在接近
+  const sequence = huntVariant.secret.sequence;
+  const progress = secretReady() ? secretProgress(comboHistory, sequence, hunt.elapsed) : 0;
+  if (progress > lastSecretProgress && progress < sequence.length) audio.playComboStep(progress);
+  lastSecretProgress = progress;
+}
+
+/* ==============================================================
    11. HUD 狀態彙整
    ============================================================== */
 const hudState = {
@@ -2152,6 +3005,7 @@ const hudState = {
   lock: { active: false, x: 0, y: 0 },
   pointer: { active: false, x: 0, y: 0, angle: 0 },
   threat: { active: false, x: 0, y: 0, kind: 'spin' },
+  secret: { name: '', sequence: [], progress: 0, cooldown: 0, ready: true },
   radar: {
     cameraYaw: 0,
     time: 0,
@@ -2160,6 +3014,13 @@ const hudState = {
     monster: { x: 0, z: 0, yaw: 0, enraged: false, alive: true }
   }
 };
+
+const THREAT_KINDS = Object.freeze({
+  telegraph_charge: 'charge',
+  telegraph_spin: 'spin',
+  telegraph_leap: 'leap',
+  telegraph_volley: 'volley'
+});
 
 function renderHud() {
   const state = hudState;
@@ -2185,7 +3046,14 @@ function renderHud() {
   state.comboStep = player.comboTimer > 0 && (player.state === 'attack_light' || player.state === 'idle')
     ? player.comboStep + 1
     : 0;
-  state.focusRatio = player.focusTimer / FOCUS_DURATION;
+  state.focusRatio = player.focusTimer / player.focusDuration;
+  state.secret.name = secretTechnique.name;
+  state.secret.sequence = huntVariant.secret.sequence;
+  state.secret.progress = lastSecretProgress;
+  state.secret.ready = secretReady();
+  state.secret.cooldown = state.secret.ready
+    ? 0
+    : player.secretCooldown / Math.max(0.1, secretTechnique.cooldown * charmMods.secretCooldown);
 
   state.bossHp = monster.hp;
   state.bossMaxHp = monster.maxHp;
@@ -2214,12 +3082,12 @@ function renderHud() {
   }
 
   // 出招預警：浮在魔物頭頂的驚嘆號
-  const telegraphing = monster.state === 'telegraph_charge' || monster.state === 'telegraph_spin';
+  const threatKind = THREAT_KINDS[monster.state];
   state.threat.active = false;
-  if (hunting && telegraphing) {
+  if (hunting && threatKind) {
     const head = headGroup.getWorldPosition(tempVectors.headWorld);
     state.threat.active = projectToScreen(head, 3.4, state.threat);
-    state.threat.kind = monster.state === 'telegraph_charge' ? 'charge' : 'spin';
+    state.threat.kind = threatKind;
   }
 
   const radar = state.radar;
@@ -2290,6 +3158,7 @@ function animate() {
     updatePlayer(dt);
     updateMonster(dt);
     resolveMonsterCollision();
+    updateHuntAudio(dt);
     updateBladeTrail(dt);
     updateSeveredTail(dt);
     particleSystem.update(dt);
