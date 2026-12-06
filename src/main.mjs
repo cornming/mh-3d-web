@@ -43,15 +43,25 @@ import {
   getWeather,
   monsterMaxHpFor,
   normalizeHuntVariant,
+  partMaxHpFor,
   resolveCharmMods
 } from './hunt-variants.mjs';
 import { ATTACK_RANGES, chooseMonsterAttack } from './monster-ai.mjs';
 import {
+  AIR_SLASHES,
+  JUMP,
+  addChainHit,
+  chainTier,
+  resolveAttackContact,
+  spansOverlap,
+  tickChain,
+  CHAIN_TIMEOUT
+} from './aerial.mjs';
+import { DEFAULT_SPECIES, SPECIES, getSpecies, randomSpeciesId } from './monster-species.mjs';
+import {
   ARENA,
   BOSS_STATUS,
   DODGE_COST,
-  GAME,
-  MONSTER_BODY,
   POTION_HEAL,
   WEAPON_PROFILES,
   clampToArena,
@@ -174,7 +184,12 @@ const monsterGroup = new THREE.Group();
 monsterGroup.position.set(0, 0, -12);
 scene.add(monsterGroup);
 
-const monsterMaterials = new Set();
+// 每種魔物各自一組材質：受擊閃光與狂暴發光只改目前出場的魔物
+const monsterMaterialSets = new Map();
+const materialSetFor = (id) => {
+  if (!monsterMaterialSets.has(id)) monsterMaterialSets.set(id, new Set());
+  return monsterMaterialSets.get(id);
+};
 
 let proceduralHunter = createProceduralHunter(THREE, hunterGroup);
 let hunterBody = proceduralHunter.body;
@@ -183,12 +198,16 @@ let blade = proceduralHunter.blade;
 let alternateWeaponPivot = proceduralHunter.dualWeaponPivot;
 let hasLoadedHunterModel = false;
 
-let proceduralMonster = createProceduralMonster(THREE, monsterGroup, monsterMaterials);
-let headGroup = proceduralMonster.headGroup;
-let tailGroup = proceduralMonster.tailGroup;
-let hornLeft = proceduralMonster.hornLeft;
-let hornRight = proceduralMonster.hornRight;
-const { eyeLightL, eyeLightR } = proceduralMonster;
+// 魔物模型：簡易備援模型一直留著，對應的 GLB 還沒載入（或載入失敗）時就顯示它
+const fallbackMonsterVisual = createProceduralMonster(THREE, monsterGroup, materialSetFor('fallback'));
+const speciesVisuals = new Map();
+let activeMonsterVisual = fallbackMonsterVisual;
+let monsterMaterials = fallbackMonsterVisual.materials;
+let headGroup = fallbackMonsterVisual.head;
+let tailGroup = fallbackMonsterVisual.tail;
+// 狂暴時的眼睛紅光，掛在目前出場魔物的頭上
+const eyeLightL = new THREE.PointLight(0xff0000, 0, 6);
+const eyeLightR = new THREE.PointLight(0xff0000, 0, 6);
 
 const primaryBladeTrail = createBladeTrail(THREE, scene);
 const secondaryBladeTrail = createBladeTrail(THREE, scene);
@@ -214,10 +233,13 @@ const monsterRig = {
   body: null,
   bodyBaseY: 0,
   tailEndPieces: [],
+  headBreakPieces: fallbackMonsterVisual.headBreak,
   head: headGroup,
   wings: [],
   tail: tailGroup,
-  eyes: []
+  eyes: [],
+  drill: null,
+  claws: []
 };
 
 const auraRings = [0, 1, 2].map((index) => {
@@ -299,7 +321,14 @@ function setGroundMarkerOpacity(marker, opacity) {
 
 const leapMarker = createGroundMarker(0xff7043, 0.32);
 scene.add(leapMarker);
+// 嵐翼龍俯衝的落點、岩鑽甲龍破土的位置
+const DIVE_COLOR = 0x4fd6c8;
+const ERUPT_COLOR = 0xffa53d;
+const diveMarker = createGroundMarker(DIVE_COLOR, 0.3);
+const eruptMarker = createGroundMarker(ERUPT_COLOR, 0.36);
+scene.add(diveMarker, eruptMarker);
 
+/* ---------- 飛行道具：棘冠甲獸的背棘、嵐翼龍的風彈 ---------- */
 const spikeGeometry = new THREE.ConeGeometry(0.2, 1.6, 6);
 spikeGeometry.rotateX(Math.PI / 2); // 尖端朝 +Z，配合 lookAt 指向飛行方向
 const spikeMaterial = new THREE.MeshStandardMaterial({
@@ -308,20 +337,42 @@ const spikeMaterial = new THREE.MeshStandardMaterial({
   emissiveIntensity: 0.8,
   roughness: 0.45
 });
-const spikePool = [];
+const ORB_COLOR = 0x7fe8de;
+const orbGeometry = new THREE.IcosahedronGeometry(0.62, 1);
+const orbMaterial = new THREE.MeshStandardMaterial({
+  color: 0xc8fff8,
+  emissive: 0x2fbfb2,
+  emissiveIntensity: 1.4,
+  transparent: true,
+  opacity: 0.82,
+  roughness: 0.2
+});
+
+/**
+ * 每種飛行道具的外觀與判定：radius 落地的爆風半徑、flight 飛行秒數、arc 拋物線高度、
+ * reach 爆風打得到的高度（跳得比這高就能躲過）。
+ */
+const PROJECTILE_KINDS = {
+  spike: { geometry: spikeGeometry, material: spikeMaterial, color: SPIKE_COLOR, radius: SPIKE_RADIUS, flight: SPIKE_FLIGHT, arc: 6, damage: 14, reach: 1.6, shockwave: 4.5 },
+  orb: { geometry: orbGeometry, material: orbMaterial, color: ORB_COLOR, radius: 2.0, flight: 0.72, arc: 0.6, damage: 16, reach: 2.2, shockwave: 5.2 }
+};
+const projectilePools = new Map();
 const activeSpikes = [];
-// 同一輪齊射最多命中一次；精準迴避任何一根就能躲開整輪
-const spikeVolley = { hasDealtDamage: false };
 const spikeLookAhead = new THREE.Vector3();
 
-function acquireSpike() {
-  let spike = spikePool.pop();
+function acquireSpike(kind = 'spike') {
+  const config = PROJECTILE_KINDS[kind];
+  if (!projectilePools.has(kind)) projectilePools.set(kind, []);
+  let spike = projectilePools.get(kind).pop();
   if (!spike) {
     spike = {
-      mesh: new THREE.Mesh(spikeGeometry, spikeMaterial),
-      marker: createGroundMarker(SPIKE_COLOR, 0.38),
+      kind,
+      config,
+      mesh: new THREE.Mesh(config.geometry, config.material),
+      marker: createGroundMarker(config.color, 0.38),
       from: new THREE.Vector3(),
       to: new THREE.Vector3(),
+      volley: null,
       delay: 0,
       elapsed: 0
     };
@@ -337,11 +388,81 @@ function releaseSpike(spike) {
   scene.remove(spike.mesh);
   scene.remove(spike.marker);
   spike.marker.visible = false;
-  spikePool.push(spike);
+  projectilePools.get(spike.kind).push(spike);
 }
+
+/** 發射一枚飛行道具；同一輪（volley）最多命中一次，精準迴避任何一枚就能躲開整輪。 */
+function launchProjectile(kind, from, to, delay, volley) {
+  const spike = acquireSpike(kind);
+  spike.from.copy(from);
+  spike.to.set(to.x, 0, to.z);
+  clampToArena(spike.to, ARENA.radius - 1);
+  spike.delay = delay;
+  spike.elapsed = 0;
+  spike.volley = volley;
+  spike.marker.position.set(spike.to.x, GROUND_MARKER_Y, spike.to.z);
+  spike.marker.scale.setScalar(spike.config.radius);
+  setGroundMarkerOpacity(spike.marker, 0);
+  activeSpikes.push(spike);
+  return spike;
+}
+
+/* ---------- 岩鑽甲龍：一整排從地面竄出的岩刺 ---------- */
+const ROCK_RADIUS = 1.4;
+const ROCK_HEIGHT = 2.9;
+const rockGeometry = new THREE.ConeGeometry(0.78, ROCK_HEIGHT, 6);
+rockGeometry.translate(0, ROCK_HEIGHT / 2, 0);
+const rockMaterial = new THREE.MeshStandardMaterial({ color: 0x6b5238, roughness: 0.95, flatShading: true });
+const rockPool = [];
+const activeRocks = [];
+
+function spawnRock(x, z, delay, volley) {
+  let rock = rockPool.pop();
+  if (!rock) {
+    rock = {
+      mesh: new THREE.Mesh(rockGeometry, rockMaterial),
+      marker: createGroundMarker(ERUPT_COLOR, 0.34),
+      elapsed: 0,
+      delay: 0,
+      risen: false,
+      volley: null
+    };
+  }
+  rock.mesh.position.set(x, -ROCK_HEIGHT, z);
+  rock.mesh.rotation.set((Math.random() - 0.5) * 0.35, Math.random() * Math.PI, (Math.random() - 0.5) * 0.35);
+  rock.mesh.visible = false;
+  rock.marker.position.set(x, GROUND_MARKER_Y, z);
+  rock.marker.scale.setScalar(ROCK_RADIUS);
+  rock.marker.visible = true;
+  setGroundMarkerOpacity(rock.marker, 0);
+  rock.elapsed = 0;
+  rock.delay = delay;
+  rock.risen = false;
+  rock.volley = volley;
+  scene.add(rock.mesh, rock.marker);
+  activeRocks.push(rock);
+}
+
+function releaseRock(rock) {
+  scene.remove(rock.mesh, rock.marker);
+  rock.marker.visible = false;
+  rockPool.push(rock);
+}
+
+/* ---------- 岩鑽甲龍潛地時地面隆起的土丘 ---------- */
+const burrowMound = new THREE.Mesh(
+  new THREE.SphereGeometry(1, 18, 8, 0, Math.PI * 2, 0, Math.PI / 2),
+  new THREE.MeshStandardMaterial({ color: 0x5c4630, roughness: 1, flatShading: true })
+);
+burrowMound.visible = false;
+scene.add(burrowMound);
 
 function clearSpikes() {
   while (activeSpikes.length > 0) releaseSpike(activeSpikes.pop());
+  while (activeRocks.length > 0) releaseRock(activeRocks.pop());
+  diveMarker.visible = false;
+  eruptMarker.visible = false;
+  burrowMound.visible = false;
 }
 
 let lastWeaponEmissive = -1;
@@ -383,9 +504,54 @@ function setMonsterEmissive(color) {
       material.emissiveIntensity = baseIntensity * 1.4;
     } else {
       material.emissive.setHex(color);
-      material.emissiveIntensity = 1;
+      material.emissiveIntensity = color === 0x3a002d ? (species.enrageGlow ?? 1) : 1;
     }
   });
+}
+
+/**
+ * 換上目前任務的魔物模型：隱藏其他魔物、把控制用的節點（頭、尾、翅膀、眼睛、岩鑽…）
+ * 指向這隻魔物，並把狂暴眼光移到牠的頭上。模型還沒載入時先用簡易備援模型。
+ */
+function activateSpeciesVisual(id) {
+  const visual = speciesVisuals.get(id) || fallbackMonsterVisual;
+  fallbackMonsterVisual.model.visible = visual === fallbackMonsterVisual;
+  speciesVisuals.forEach((entry) => {
+    entry.model.visible = entry === visual;
+  });
+  activeMonsterVisual = visual;
+  monsterVisual = visual.isFallback ? null : visual.model;
+  monsterMixer = visual.mixer;
+  monsterMaterials = visual.materials;
+  headGroup = visual.head || fallbackMonsterVisual.head;
+  tailGroup = visual.tail || fallbackMonsterVisual.tail;
+  monsterRig.body = visual.body;
+  monsterRig.bodyBaseY = visual.body ? visual.body.position.y : 0;
+  monsterRig.head = headGroup;
+  monsterRig.tail = tailGroup;
+  monsterRig.wings = visual.wings;
+  monsterRig.eyes = visual.eyes;
+  monsterRig.tailEndPieces = visual.tailEnd;
+  monsterRig.headBreakPieces = visual.headBreak;
+  monsterRig.drill = visual.drill;
+  monsterRig.claws = visual.claws;
+  visual.model.position.set(0, 0, 0);
+  visual.model.rotation.set(0, 0, 0);
+  monsterRig.wings.forEach((wing) => wing.scale.set(1, 1, 1));
+
+  headGroup.add(eyeLightL, eyeLightR);
+  const [eyeL, eyeR] = visual.eyes;
+  if (eyeL && eyeR) {
+    eyeLightL.position.copy(eyeL.position).setZ(eyeL.position.z + 0.3);
+    eyeLightR.position.copy(eyeR.position).setZ(eyeR.position.z + 0.3);
+  } else {
+    eyeLightL.position.set(0.9, 0.4, 1.6);
+    eyeLightR.position.set(-0.9, 0.4, 1.6);
+  }
+  lastMonsterEmissive = -1;
+  setMonsterEmissive(0x000000);
+  syncMonsterPartBreakVisuals();
+  needsStaticRender = true;
 }
 
 function applyWeaponMode() {
@@ -433,7 +599,7 @@ loadVisualAssets({
   world,
   hunterGroup,
   monsterGroup,
-  monsterMaterials,
+  materialSetFor,
   onProgress: (fraction, status) => menus.setLoading(fraction, status),
   onHunterLoaded: (loaded) => {
     proceduralHunter?.dispose();
@@ -457,25 +623,9 @@ loadVisualAssets({
     applyWeaponMode();
     needsStaticRender = true;
   },
-  onMonsterLoaded: (loaded) => {
-    proceduralMonster?.dispose(loaded.head);
-    proceduralMonster = null;
-    monsterVisual = loaded.model;
-    monsterMixer = loaded.mixer;
-    headGroup = loaded.head || headGroup;
-    tailGroup = loaded.tail || tailGroup;
-    hornLeft = loaded.hornL || hornLeft;
-    hornRight = loaded.hornR || hornRight;
-    monsterRig.body = loaded.body;
-    monsterRig.bodyBaseY = loaded.body ? loaded.body.position.y : 0;
-    monsterRig.head = headGroup;
-    monsterRig.tail = tailGroup;
-    monsterRig.wings = loaded.wings;
-    monsterRig.eyes = loaded.eyes;
-    monsterRig.tailEndPieces = loaded.tailEndPieces;
-    lastMonsterEmissive = -1;
-    syncMonsterPartBreakVisuals();
-    needsStaticRender = true;
+  onMonsterLoaded: (speciesId, loaded) => {
+    speciesVisuals.set(speciesId, loaded);
+    if (speciesId === species.id) activateSpeciesVisual(speciesId);
   },
   onEnvironmentLoaded: () => {
     needsStaticRender = true;
@@ -495,8 +645,9 @@ let hunterStepPhase = 0;
 const moveInputForVisual = { x: 0, z: 0 };
 const HUNTER_ROLL_PIVOT = 0.95;
 
-const animateHunterVisual = (dt, moving, rollAngle = 0) => {
+const animateHunterVisual = (dt, moving, rollAngle = 0, airborne = false) => {
   if (!hunterVisual) return;
+  if (airborne) moving = false;
   const speed = moving ? 10.5 : 2.4;
   const stride = moving ? Math.sin(simElapsed * speed) : 0;
   const breathe = Math.sin(simElapsed * 2.4) * 0.012;
@@ -527,6 +678,12 @@ const animateHunterVisual = (dt, moving, rollAngle = 0) => {
     hunterRig.chest.scale.y = 1 + breathe * 0.8;
   }
   hunterRig.legs.forEach((leg, index) => {
+    if (airborne) {
+      // 滯空時一腳屈膝、一腳後收
+      leg.rotation.x = THREE.MathUtils.lerp(leg.rotation.x, index === 0 ? -0.75 : 0.45, Math.min(1, 14 * dt));
+      leg.rotation.z = 0;
+      return;
+    }
     leg.rotation.x = moving ? stride * (index === 0 ? 0.22 : -0.22) : 0;
     leg.rotation.z = moving ? stride * (index === 0 ? 0.035 : -0.035) : 0;
   });
@@ -590,8 +747,8 @@ const updateSingleTrail = (trail, targetBlade, baseY, tipY, isSwinging, colorHex
 };
 
 const updateBladeTrail = (dt) => {
-  const isHeavy = player.state === 'attack_heavy';
-  const isSwinging = player.state === 'attack_light' || isHeavy;
+  const isHeavy = player.state === 'attack_heavy' || player.state === 'plunge';
+  const isSwinging = player.state === 'attack_light' || player.state === 'air_slash' || isHeavy;
   const colorHex = isHeavy ? 0xffc46a : 0xbfeaff;
   const intensity = isHeavy ? 0.95 : 0.6;
   const usingDual = weaponMode === 'dualblades' && hunterRig.dualBlades.length >= 2;
@@ -613,13 +770,17 @@ const updateBladeTrail = (dt) => {
   );
 };
 
-const animateMonsterVisual = () => {
+const DRILL_STATES = new Set(['telegraph_drill', 'drill', 'dig', 'underground', 'telegraph_erupt', 'erupt']);
+const DIGGING_STATES = new Set(['dig', 'underground', 'telegraph_erupt']);
+
+const animateMonsterVisual = (dt = 0) => {
   if (!monsterVisual) return;
   const alive = monster.state !== 'dead';
   const enraged = monster.isEnraged && alive;
   const pulse = alive ? 1 + Math.sin(simElapsed * (enraged ? 11 : 2.2)) * (enraged ? 0.035 : 0.012) : 1;
   const breathing = alive ? Math.sin(simElapsed * 2.1) * 0.04 : 0;
-  const isMoving = monster.state === 'chase' || monster.state === 'charge' || monster.state === 'leap';
+  const isMoving = monster.state === 'chase' || monster.state === 'charge' || monster.state === 'leap'
+    || monster.state === 'drill' || monster.state === 'bite';
   const gait = isMoving ? Math.sin(simElapsed * (enraged ? 9.5 : 7.0)) : 0;
   const hitReaction = monster.hitFlashTimer > 0
     ? Math.sin(simElapsed * 46) * Math.min(1, monster.hitFlashTimer * 8)
@@ -635,11 +796,26 @@ const animateMonsterVisual = () => {
       ? -0.34 - Math.sin(simElapsed * 14) * 0.05
       : (alive ? Math.sin(simElapsed * 2.2) * 0.018 - hitReaction * 0.035 : 0.3);
   }
-  monsterRig.wings.forEach((wing, index) => {
-    const phaseOffset = index === 0 ? 0 : Math.PI;
-    const flap = isMoving ? Math.sin(simElapsed * (enraged ? 8.5 : 6.2) + phaseOffset) : Math.sin(simElapsed * 2.1 + phaseOffset) * 0.3;
-    wing.rotation.z = alive ? flap * (enraged ? 0.16 : 0.08) : 0;
-    wing.rotation.x = monster.state === 'roar' ? -0.18 : 0;
+  if (species.flight) {
+    animateWings(dt, alive, enraged);
+  } else {
+    monsterRig.wings.forEach((wing, index) => {
+      const phaseOffset = index === 0 ? 0 : Math.PI;
+      const flap = isMoving ? Math.sin(simElapsed * (enraged ? 8.5 : 6.2) + phaseOffset) : Math.sin(simElapsed * 2.1 + phaseOffset) * 0.3;
+      wing.rotation.z = alive ? flap * (enraged ? 0.16 : 0.08) : 0;
+      wing.rotation.x = monster.state === 'roar' ? -0.18 : 0;
+    });
+  }
+  // 岩鑽：出招與鑽地時高速旋轉；爪子在鑽地時不停扒土
+  if (monsterRig.drill) {
+    const drillSpeed = alive && DRILL_STATES.has(monster.state) ? (enraged ? 26 : 20) : 1.2;
+    monster.drillSpin += drillSpeed * dt;
+    monsterRig.drill.rotation.z = monster.drillSpin;
+  }
+  monsterRig.claws.forEach((claw, index) => {
+    claw.rotation.x = alive && DIGGING_STATES.has(monster.state)
+      ? Math.sin(simElapsed * 16 + index * Math.PI) * 0.55
+      : THREE.MathUtils.lerp(claw.rotation.x, 0, Math.min(1, 8 * dt));
   });
   if (monsterRig.tail) {
     monsterRig.tail.rotation.y = monster.state === 'spin' || !alive
@@ -649,6 +825,33 @@ const animateMonsterVisual = () => {
   }
   monsterRig.eyes.forEach((eye) => {
     eye.scale.setScalar(enraged ? 1.16 + Math.sin(simElapsed * 12) * 0.06 : 1);
+  });
+};
+
+/** 嵐翼龍的翅膀：在地面收攏、飛行時大幅拍動，俯衝時往後收。 */
+const animateWings = (dt, alive, enraged) => {
+  const flying = monster.airborne || FLYING_STATES.has(monster.state);
+  const diving = monster.state === 'dive' || monster.state === 'telegraph_dive';
+  const strong = monster.state === 'takeoff' || monster.state === 'landing' || monster.state === 'telegraph_gust';
+  const rate = strong ? 13 : (enraged ? 11 : 9);
+  const blend = Math.min(1, 6 * dt);
+  monsterRig.wings.forEach((wing) => {
+    const side = Math.sign(wing.position.x) || 1;
+    let spread = 0.58;
+    let sweep = 0.45;
+    let lift = -0.28;
+    if (alive && flying) {
+      spread = 1;
+      sweep = diving ? 0.75 : 0;
+      lift = diving ? 0.2 : Math.sin(simElapsed * rate) * (strong ? 0.7 : 0.5) + 0.12;
+    } else if (alive && monster.state === 'roar') {
+      spread = 1;
+      sweep = 0;
+      lift = 0.35 + Math.sin(simElapsed * 20) * 0.05;
+    }
+    wing.scale.x = THREE.MathUtils.lerp(wing.scale.x, spread, blend);
+    wing.rotation.y = THREE.MathUtils.lerp(wing.rotation.y, side * sweep, blend);
+    wing.rotation.z = flying && alive && !diving ? side * lift : THREE.MathUtils.lerp(wing.rotation.z, side * lift, blend);
   });
 };
 
@@ -667,32 +870,50 @@ const updateEnrageAura = (dt) => {
   });
 };
 
+/** 出招前搖時魔物腳下的預警圈：顏色與半徑依招式而定（半徑為魔物局部座標）。 */
+function telegraphRingStyle(state) {
+  switch (state) {
+    case 'telegraph_charge':
+    case 'telegraph_bite':
+    case 'telegraph_drill':
+    case 'telegraph_roll':
+      return [0xff4d4d, 4.25];
+    case 'telegraph_spin':
+      // 甩尾預警圈對齊實際判定半徑，斷尾後縮小，避免視覺誤導
+      return [0xffa726, monster.isTailBroken ? species.reach.spinBroken : species.reach.spin];
+    case 'telegraph_volley':
+      return [0xc77dff, 3.45];
+    case 'telegraph_rocks':
+      return [ERUPT_COLOR, 3.45];
+    case 'telegraph_gust':
+      return [DIVE_COLOR, ATTACK_RANGES.gustRadius];
+    case 'roar':
+      return [0xb26cff, 3.45];
+    default:
+      return null;
+  }
+}
+
 const updateMonsterTelegraph = (dt) => {
-  const isCharge = phase === 'hunting' && monster.state === 'telegraph_charge';
-  const isSpin = phase === 'hunting' && monster.state === 'telegraph_spin';
-  const isVolley = phase === 'hunting' && monster.state === 'telegraph_volley';
-  const isRoar = phase === 'hunting' && monster.state === 'roar';
-  const isTelegraphing = isCharge || isSpin || isVolley || isRoar;
-  const targetOpacity = isTelegraphing ? (monster.isEnraged ? 0.62 : 0.44) : 0;
+  const style = phase === 'hunting' ? telegraphRingStyle(monster.state) : null;
+  const targetOpacity = style ? (monster.isEnraged ? 0.62 : 0.44) : 0;
   monsterWarningRing.material.opacity = THREE.MathUtils.lerp(
     monsterWarningRing.material.opacity,
     targetOpacity,
     10 * dt
   );
+  // 預警圈永遠貼在地面上（魔物飛在空中或潛在地底時也一樣）
+  monsterWarningRing.position.y = (0.08 - monsterGroup.position.y) / monsterVariant.scale;
 
-  if (!isTelegraphing) {
+  if (!style) {
     monsterWarningRing.visible = monsterWarningRing.material.opacity > 0.004;
     return;
   }
   monsterWarningRing.visible = true;
-
-  const color = isCharge ? 0xff4d4d : (isSpin ? 0xffa726 : (isVolley ? 0xc77dff : 0xb26cff));
+  const [color, radius] = style;
   monsterWarningRing.material.color.setHex(color);
-  const pulse = 0.97 + Math.sin(simElapsed * (isRoar ? 12 : 18)) * 0.03;
-  // 甩尾預警圈對齊實際判定半徑（斷尾 5.8m / 完整 8.2m），避免視覺誤導
-  const spinHitRadius = monster.isTailBroken ? 5.8 : 8.2;
-  const baseScale = isSpin ? (spinHitRadius / WARNING_RING_OUTER_RADIUS) : (isCharge ? 1.05 : 0.85);
-  monsterWarningRing.scale.setScalar(baseScale * pulse);
+  const pulse = 0.97 + Math.sin(simElapsed * (monster.state === 'roar' ? 12 : 18)) * 0.03;
+  monsterWarningRing.scale.setScalar((radius / WARNING_RING_OUTER_RADIUS) * pulse);
 };
 
 /* ==============================================================
@@ -744,8 +965,22 @@ const player = {
   heavyVariant: null,
   chargeStartTime: 0,
   secretCooldown: 0,
-  knockback: new THREE.Vector3()
+  knockback: new THREE.Vector3(),
+  // 空中動作：airborne 滯空、air_slash 空中斬、plunge 下落斬、land 下落斬著地硬直
+  vy: 0,
+  jumpsUsed: 0,
+  jumpStartedAt: -Infinity,
+  evadeKind: null,
+  flipTimer: 0,
+  airSlashStep: 0,
+  airSlashes: 0,
+  airComboTimer: 0,
+  plungePhase: 'windup',
+  plungeHeight: 0,
+  airVelocity: new THREE.Vector3()
 };
+const AIR_STATES = new Set(['airborne', 'air_slash', 'plunge']);
+const isHunterAirborne = () => AIR_STATES.has(player.state);
 
 const monster = {
   hp: 800,
@@ -773,11 +1008,33 @@ const monster = {
   leapFrom: new THREE.Vector3(),
   leapTo: new THREE.Vector3(),
   leapTelegraph: 1,
-  stepPhase: 0
+  stepPhase: 0,
+  // 嵐翼龍：是否在空中、升空／落地後經過的秒數、空中累積的傷害（打落用）
+  airborne: false,
+  airTime: 0,
+  groundTime: 0,
+  airDamage: 0,
+  orbitAngle: 0,
+  flapPhase: 0,
+  fallSpeed: 0,
+  orbsLeft: 0,
+  orbTimer: 0,
+  orbVolley: { hasDealtDamage: false },
+  // 俯衝與破土的目標位置、出發位置與前搖總長
+  attackTarget: new THREE.Vector3(),
+  attackFrom: new THREE.Vector3(),
+  attackTelegraph: 1,
+  // 岩鑽甲龍：滾動角度、地鳴計時、岩鑽轉速
+  rollAngle: 0,
+  rumbleTimer: 0,
+  drillSpin: 0
 };
 
-// 這場狩獵的變異（天候、魔物個體、秘傳奧義、護石）與換算後的倍率
+// 這場狩獵的變異（討伐目標、天候、魔物個體、秘傳奧義、護石）與換算後的倍率
 let huntVariant = defaultHuntVariant();
+let species = getSpecies(DEFAULT_SPECIES);
+// 任務看板上選的討伐目標：第一次打開看板時隨機挑一種，之後記住上一次的選擇
+let chosenSpecies = null;
 let charmMods = resolveCharmMods(null);
 let monsterVariant = getMonsterVariant('standard');
 let secretTechnique = getSecretTechnique(huntVariant.secret.id);
@@ -810,6 +1067,11 @@ function setPhase(next) {
 /** 套用一組變異：換算魔物與護石倍率，並把天候套到場景上。 */
 function applyHuntVariant(variant) {
   huntVariant = normalizeHuntVariant(variant);
+  if (species.id !== huntVariant.species || activeMonsterVisual !== (speciesVisuals.get(huntVariant.species) || fallbackMonsterVisual)) {
+    species = getSpecies(huntVariant.species);
+    activateSpeciesVisual(species.id);
+  }
+  hud.setTarget({ name: species.name, parts: species.parts });
   charmMods = resolveCharmMods(huntVariant.charm);
   monsterVariant = getMonsterVariant(huntVariant.monster);
   secretTechnique = getSecretTechnique(huntVariant.secret.id);
@@ -822,16 +1084,28 @@ function applyHuntVariant(variant) {
   needsStaticRender = true;
 }
 
-/** 任務看板：抽一組新的變異並更新看板內容。 */
+/** 任務看板：抽一組新的變異（保留目前選的討伐目標）並更新看板內容。 */
 function rollHuntVariant() {
-  const variant = createHuntVariant();
+  if (!chosenSpecies) chosenSpecies = randomSpeciesId();
+  const variant = createHuntVariant(undefined, chosenSpecies);
   applyHuntVariant(variant);
+  menus.setQuestIntel(describeVariant());
+}
+
+/** 任務看板：換一個討伐目標，其餘變異不變。 */
+function chooseSpecies(id) {
+  if (!SPECIES.some((entry) => entry.id === id) || huntVariant.species === id) return;
+  chosenSpecies = id;
+  applyHuntVariant({ ...huntVariant, species: id });
   menus.setQuestIntel(describeVariant());
 }
 
 /** 給選單顯示用的變異說明。 */
 function describeVariant() {
   return {
+    species,
+    speciesList: SPECIES,
+    bestTimeSeconds: records.species?.[species.id]?.bestTimeSeconds ?? null,
     weather: getWeather(huntVariant.weather),
     monster: monsterVariant,
     secret: { ...secretTechnique, sequence: huntVariant.secret.sequence },
@@ -860,8 +1134,9 @@ function removeSeveredTail() {
 }
 
 function syncMonsterPartBreakVisuals() {
-  if (hornLeft) hornLeft.visible = !monster.isHeadBroken;
-  if (hornRight) hornRight.visible = !monster.isHeadBroken;
+  monsterRig.headBreakPieces.forEach((piece) => {
+    piece.visible = !monster.isHeadBroken;
+  });
   if (monsterRig.tailEndPieces.length > 0) {
     monsterRig.tailEndPieces.forEach((piece) => {
       piece.visible = !monster.isTailBroken;
@@ -948,9 +1223,21 @@ function resetHuntState() {
     techniqueIsSecret: false,
     heavyVariant: null,
     chargeStartTime: 0,
-    secretCooldown: 0
+    secretCooldown: 0,
+    vy: 0,
+    jumpsUsed: 0,
+    jumpStartedAt: -Infinity,
+    evadeKind: null,
+    flipTimer: 0,
+    airSlashStep: 0,
+    airSlashes: 0,
+    airComboTimer: 0,
+    plungePhase: 'windup',
+    plungeHeight: 0
   });
   player.knockback.set(0, 0, 0);
+  player.airVelocity.set(0, 0, 0);
+  resetChain();
   comboHistory.length = 0;
   bufferedActions.length = 0;
   lastSecretProgress = 0;
@@ -964,18 +1251,28 @@ function resetHuntState() {
     hasDealtDamage: false,
     staggerBuildUp: 0,
     hitFlashTimer: 0,
-    headHp: Math.round(200 * monsterVariant.partHp),
+    headHp: partMaxHpFor(huntVariant, 'head'),
     isHeadBroken: false,
-    tailHp: Math.round(180 * monsterVariant.partHp),
+    tailHp: partMaxHpFor(huntVariant, 'tail'),
     isTailBroken: false,
     hasRoared25: false,
     hasRoared60: false,
     chainCharges: 0,
-    stepPhase: 0
+    stepPhase: 0,
+    airborne: false,
+    airTime: 0,
+    groundTime: 0,
+    airDamage: 0,
+    flapPhase: 0,
+    fallSpeed: 0,
+    orbsLeft: 0,
+    rollAngle: 0,
+    rumbleTimer: 0
   });
   monster.recentAttacks.length = 0;
   clearSpikes();
   leapMarker.visible = false;
+  resetMonsterPose();
   resetHuntAudio();
   Object.assign(hunt, normalizeQuestProgress());
 
@@ -985,6 +1282,7 @@ function resetHuntState() {
   monsterGroup.rotation.set(0, 0, 0);
   hunterGroup.position.set(0, 0, 22);
   hunterGroup.rotation.set(0, Math.PI, 0);
+  cameraBaseY = 0;
   if (hunterVisual) hunterVisual.rotation.y = 0;
   lastMonsterEmissive = -1;
   lastWeaponEmissive = -1;
@@ -1117,8 +1415,8 @@ function beginIntro(eyebrow) {
   hud.setHintsCollapsed(false);
   hud.callout({
     eyebrow,
-    title: GAME.questName,
-    sub: `${monsterVariant.id === 'standard' ? '' : `${monsterVariant.label}・`}討伐　${GAME.monsterName}`,
+    title: species.questName,
+    sub: `${monsterVariant.id === 'standard' ? '' : `${monsterVariant.label}・`}討伐　${species.name}`,
     duration: 2500
   });
   audio.playQuestStart();
@@ -1188,7 +1486,8 @@ function finishHunt(victory, reason) {
     monster.state = 'dead';
     monster.timer = 0;
     monster.isEnraged = false;
-    monsterGroup.position.y = 0;
+    monster.airborne = false;
+    resetMonsterPose();
     eyeLightL.intensity = 0;
     eyeLightR.intensity = 0;
     audio.playRoar();
@@ -1197,7 +1496,7 @@ function finishHunt(victory, reason) {
       questClearTimer = 0;
       music.play('victory');
     }, 900);
-    hud.callout({ eyebrow: 'TARGET SLAIN', title: '討伐完成', sub: GAME.monsterName, duration: 3300 });
+    hud.callout({ eyebrow: 'TARGET SLAIN', title: '討伐完成', sub: species.name, duration: 3300 });
   } else {
     music.play('defeat');
     hud.callout({
@@ -1214,7 +1513,7 @@ function presentResult() {
   const rank = evaluateHuntRank({ victory, elapsedSeconds: hunt.elapsed, damageTaken: hunt.damageTaken });
   let isNewBestTime = false;
   if (victory) {
-    const merged = mergeHuntRecord(records, { elapsedSeconds: hunt.elapsed, rank });
+    const merged = mergeHuntRecord(records, { elapsedSeconds: hunt.elapsed, rank, species: species.id });
     records = merged.records;
     isNewBestTime = merged.isNewBestTime;
     writeRecords(saveStorage, records);
@@ -1229,18 +1528,21 @@ function presentResult() {
     { label: '部位破壞', value: `${partsBroken} / 2`, tone: partsBroken === 2 ? 'good' : '' },
     { label: '承受傷害', value: String(hunt.damageTaken), tone: hunt.damageTaken === 0 ? 'good' : (hunt.damageTaken >= 80 ? 'bad' : '') },
     { label: '回復藥使用', value: String(hunt.potionsUsed), unit: '瓶' },
+    { label: '最高連擊', value: String(hunt.maxChain), unit: '連', tone: hunt.maxChain >= 20 ? 'good' : '' },
+    { label: '空中命中', value: String(hunt.aerialHits), unit: '次' },
     { label: '連技發動', value: String(hunt.combosUsed), unit: '次' },
     { label: '秘傳奧義', value: String(hunt.secretsUsed), unit: '次', tone: hunt.secretsUsed > 0 ? 'good' : '' }
   ];
   const recordItems = [
     ['累計 ', { tag: 'b', text: String(gameStats.victories) }, ' 勝 ', { tag: 'b', text: String(gameStats.defeats) }, ' 敗']
   ];
-  if (records.bestTimeSeconds !== null) {
-    recordItems.push(['最快討伐 ', { tag: 'b', text: formatQuestClock(records.bestTimeSeconds) }]);
+  const speciesBest = records.species?.[species.id]?.bestTimeSeconds ?? null;
+  if (speciesBest !== null) {
+    recordItems.push([`${species.name}最快 `, { tag: 'b', text: formatQuestClock(speciesBest) }]);
   }
   const monsterLabel = monsterVariant.id === 'standard' ? '' : `${monsterVariant.label}・`;
   const reasonText = victory
-    ? `成功討伐${monsterLabel}${GAME.monsterName}`
+    ? `成功討伐${monsterLabel}${species.name}`
     : (reason === 'timeout' ? '未能在時限內完成討伐' : '獵人體力耗盡，被迫撤退');
   setPhase('result');
   menus.showResult({
@@ -1264,6 +1566,9 @@ function handleMenuCommand(command, detail) {
       break;
     case 'charm':
       if (huntVariant.charmChoices.includes(detail.charm)) huntVariant.charm = detail.charm;
+      break;
+    case 'species':
+      chooseSpecies(detail.species);
       break;
     case 'quest-back':
       resetVariantPreview();
@@ -1343,6 +1648,8 @@ let cameraYaw = 0;
 let cameraPitch = 0.35;
 let cameraDistance = 18;
 let titleOrbit = 2.5;
+// 跳躍時鏡頭只跟上一部分高度並平滑移動，避免畫面上下晃動
+let cameraBaseY = 0;
 
 const canvas = renderer.domElement;
 const lockButton = document.querySelector('#touch-controls [data-action="lock"]');
@@ -1386,6 +1693,7 @@ window.addEventListener('keydown', (e) => {
   if (k === ' ') requestAction('dodge');
   else if (k === 'j') requestAction('light');
   else if (k === 'k') requestAction('charge');
+  else if (k === 'l') requestAction('jump');
   else if (k === 'e') usePotion();
   else if (k === 'r') useSharpen();
   else if (k === '1') setWeaponMode('greatsword');
@@ -1441,6 +1749,7 @@ const touch = createTouchControls({
     if (action === 'light') requestAction('light');
     else if (action === 'dodge') requestAction('dodge');
     else if (action === 'charge') requestAction('charge');
+    else if (action === 'jump') requestAction('jump');
     else if (action === 'lock') toggleLockOn();
   },
   onActionEnd: (action) => {
@@ -1540,12 +1849,12 @@ const isChargeHeld = () => Boolean(keys.k) || touch.isHeld('charge');
 /** 所有出招輸入的入口：待機時立刻執行，動作中則暫存一小段時間，動作結束就接上。 */
 function requestAction(type) {
   if (phase !== 'hunting') return;
-  if (player.state === 'idle') {
+  if (player.state === 'idle' || player.state === 'airborne') {
     performAction(type);
     return;
   }
   const bufferable = player.state === 'attack_light' || player.state === 'attack_heavy'
-    || player.state === 'dodge' || player.state === 'technique';
+    || player.state === 'dodge' || player.state === 'technique' || player.state === 'air_slash';
   if (!bufferable) return;
   const entry = { type, expires: hunt.elapsed + INPUT_BUFFER_SECONDS + Math.max(0, player.timer) };
   if (bufferedActions.length >= INPUT_BUFFER_LIMIT) bufferedActions[bufferedActions.length - 1] = entry;
@@ -1560,14 +1869,22 @@ function releaseBufferedCharge() {
 }
 
 function performAction(type) {
+  if (player.state === 'airborne') {
+    // 空中：斬擊變成空中斬、蓄力鍵變成下落斬、跳躍鍵是二段跳；不能翻滾
+    if (type === 'light') startAirSlash();
+    else if (type === 'charge') startPlunge();
+    else if (type === 'jump') triggerJump();
+    return;
+  }
   if (type === 'light') handleLightAttack();
   else if (type === 'dodge') triggerDodge();
   else if (type === 'charge') startCharge();
+  else if (type === 'jump') triggerJump();
 }
 
 /** 回到待機時，執行仍在有效期限內的緩衝輸入。 */
 function consumeBufferedAction() {
-  while (bufferedActions.length > 0 && player.state === 'idle') {
+  while (bufferedActions.length > 0 && (player.state === 'idle' || player.state === 'airborne')) {
     const { type, expires, released = false } = bufferedActions.shift();
     if (hunt.elapsed > expires) continue;
     performAction(type);
@@ -1653,6 +1970,128 @@ function triggerDodge() {
   faceActionDirection(false);
   audio.playRoll();
   recordToken('D', hunt.elapsed, hunt.elapsed + player.actionDuration);
+}
+
+/* ---------- 跳躍、二段跳、空中斬與下落斬 ---------- */
+
+/** 地面上起跳；空中再按一次是二段跳（起跳瞬間有短暫無敵，並前空翻）。 */
+function triggerJump() {
+  if (phase !== 'hunting') return;
+  if (player.state === 'idle') {
+    if (!spendStamina(JUMP.cost)) return;
+    // 保留起跳時的移動方向與速度，空中還能再微調
+    player.airVelocity.set(moveInputForVisual.x, 0, moveInputForVisual.z).multiplyScalar(player.speed);
+    player.vy = JUMP.velocity;
+    player.jumpsUsed = 1;
+    player.airSlashes = 0;
+    player.airSlashStep = 0;
+    player.state = 'airborne';
+    player.jumpStartedAt = hunt.elapsed;
+    comboHistory.length = 0;
+    audio.playJump(false);
+    return;
+  }
+  if (player.state !== 'airborne' || player.jumpsUsed >= 2) return;
+  if (!spendStamina(JUMP.doubleCost)) return;
+  player.vy = JUMP.doubleVelocity;
+  player.jumpsUsed = 2;
+  player.airSlashes = 0;
+  player.airSlashStep = 0;
+  player.jumpStartedAt = hunt.elapsed;
+  player.invincible = Math.max(player.invincible, JUMP.doubleInvincible + charmMods.dodgeInvincible * 0.5);
+  player.evadeKind = 'jump';
+  player.flipTimer = 0.42;
+  faceActionDirection(false);
+  if (moveInputForVisual.x * moveInputForVisual.x + moveInputForVisual.z * moveInputForVisual.z > 0.01) {
+    player.airVelocity.set(moveInputForVisual.x, 0, moveInputForVisual.z).multiplyScalar(player.speed);
+  }
+  audio.playJump(true);
+  particleSystem.spawnShockwave(hunterGroup.position, 3.2, 0xbfe4ff);
+}
+
+/** 空中斬：最多三段，第三段是迴旋斬；每段都讓身體稍微浮起，延長滯空時間。 */
+function startAirSlash() {
+  if (player.state !== 'airborne' || player.airSlashes >= JUMP.maxAirSlashes) return;
+  const profile = WEAPON_PROFILES[weaponMode];
+  if (!spendStamina(profile.lightCost)) return;
+  player.airSlashStep = player.airComboTimer > 0 ? Math.min(AIR_SLASHES.length - 1, player.airSlashStep + 1) : 0;
+  const slash = AIR_SLASHES[player.airSlashStep];
+  player.airSlashes += 1;
+  player.state = 'air_slash';
+  player.timer = slash.duration;
+  player.actionDuration = slash.duration;
+  player.hasHitThisSwing = false;
+  player.vy = Math.max(player.vy, slash.lift);
+  faceActionDirection(true);
+  audio.playSlash(slash.spin === true);
+}
+
+/** 下落斬：在空中短暫停頓後急速下墜，著地時震出一圈衝擊。 */
+function startPlunge() {
+  if (player.state !== 'airborne') return;
+  if (!spendStamina(JUMP.plungeCost)) return;
+  player.state = 'plunge';
+  player.plungePhase = 'windup';
+  player.timer = 0.14;
+  player.actionDuration = 0.14;
+  player.vy = 0;
+  player.hasHitThisSwing = false;
+  player.plungeHeight = hunterGroup.position.y;
+  player.airVelocity.multiplyScalar(0.2);
+  faceActionDirection(true);
+  audio.playPlunge();
+}
+
+/** 落地：一般落地直接回到待機；下落斬著地有震波與短暫硬直。 */
+function landHunter() {
+  const wasPlunging = player.state === 'plunge';
+  hunterGroup.position.y = 0;
+  player.vy = 0;
+  player.jumpsUsed = 0;
+  player.airSlashes = 0;
+  player.flipTimer = 0;
+  player.airVelocity.set(0, 0, 0);
+  if (hunterVisual) hunterVisual.rotation.y = 0;
+  if (!wasPlunging) {
+    player.state = 'idle';
+    setWeaponEmissive(0x000000);
+    audio.playLand(false);
+    return;
+  }
+  player.state = 'land';
+  player.timer = 0.32;
+  player.actionDuration = 0.32;
+  resolvePlungeImpact();
+}
+
+/** 下落斬著地：震波範圍內的魔物受到傷害；砸中潛地中的岩鑽甲龍會把牠震出地面。 */
+function resolvePlungeImpact() {
+  const position = hunterGroup.position;
+  const fallBonus = 1 + Math.min(0.6, player.plungeHeight * 0.08);
+  audio.playPlungeImpact();
+  triggerScreenShake(0.75, 0.3);
+  particleSystem.spawnShockwave(position, JUMP.plungeRadius * 2.6, 0xffd27a);
+  particleSystem.spawnHitSparks(tempVectors.hitCenter.set(position.x, 0.4, position.z), 12, true, 0xc9a26a);
+  if (isMonsterUnderground() && species.burrow) {
+    const dx = position.x - monsterGroup.position.x;
+    const dz = position.z - monsterGroup.position.z;
+    if (Math.hypot(dx, dz) < species.burrow.quakeRadius * monsterVariant.scale) forceMonsterOutOfGround();
+  }
+  if (player.hasHitThisSwing) return;
+  const profile = WEAPON_PROFILES[weaponMode];
+  const baseDamage = profile.heavyDamageMin + Math.random() * (profile.heavyDamageMax - profile.heavyDamageMin);
+  applyStrike({
+    x: position.x,
+    z: position.z,
+    radius: JUMP.plungeRadius,
+    bottom: 0,
+    top: 2.2,
+    baseDamage: baseDamage * 0.9,
+    isHeavy: true,
+    comboMultiplier: fallBonus,
+    staggerBonus: 30,
+    sparkColor: 0xffd27a
+  });
 }
 
 function handleLightAttack() {
@@ -1835,14 +2274,15 @@ function getMonsterSpine() {
   const forwardX = Math.sin(yaw);
   const forwardZ = Math.cos(yaw);
   const scale = monsterVariant.scale;
-  const tailZ = monster.isTailBroken ? MONSTER_BODY.severedTailZ : MONSTER_BODY.tailZ;
-  const length = MONSTER_BODY.headZ - tailZ;
+  const body = species.body;
+  const tailZ = monster.isTailBroken ? body.severedTailZ : body.tailZ;
+  const length = body.headZ - tailZ;
   monsterSpine.tail.x = monsterGroup.position.x + forwardX * tailZ * scale;
   monsterSpine.tail.z = monsterGroup.position.z + forwardZ * tailZ * scale;
-  monsterSpine.head.x = monsterGroup.position.x + forwardX * MONSTER_BODY.headZ * scale;
-  monsterSpine.head.z = monsterGroup.position.z + forwardZ * MONSTER_BODY.headZ * scale;
-  monsterSpine.zones.tailUntil = (MONSTER_BODY.tailUntilZ - tailZ) / length;
-  monsterSpine.zones.headFrom = (MONSTER_BODY.headFromZ - tailZ) / length;
+  monsterSpine.head.x = monsterGroup.position.x + forwardX * body.headZ * scale;
+  monsterSpine.head.z = monsterGroup.position.z + forwardZ * body.headZ * scale;
+  monsterSpine.zones.tailUntil = (body.tailUntilZ - tailZ) / length;
+  monsterSpine.zones.headFrom = (body.headFromZ - tailZ) / length;
   return monsterSpine;
 }
 
@@ -1858,13 +2298,17 @@ function measureMonsterGap() {
     spine.head.x, spine.head.z,
     monsterGapClosest
   );
-  const minDistance = MONSTER_BODY.collisionRadii[spineZone(closest.t, spine.zones)] * monsterVariant.scale + 0.6;
+  const minDistance = species.body.collisionRadii[spineZone(closest.t, spine.zones)] * monsterVariant.scale + 0.6;
   return { closest, minDistance, gap: closest.distance - minDistance };
 }
 
 /** 獵人不能穿過魔物的身體：重疊時沿最近點的法線方向推開。 */
 function resolveMonsterCollision() {
-  if (monster.state === 'dead' || player.state === 'down' || isMonsterAirborne()) return;
+  if (monster.state === 'dead' || player.state === 'down' || isMonsterUntargetable()) return;
+  // 跳過魔物頭頂、或從飛在空中的魔物下方穿過時不會被推開
+  const span = getMonsterSpan();
+  const hunterY = hunterGroup.position.y;
+  if (!spansOverlap(hunterY, hunterY + JUMP.hunterHeight, span.bottom, span.top)) return;
   const { closest, minDistance, gap } = measureMonsterGap();
   if (gap >= 0) return;
   const position = hunterGroup.position;
@@ -1898,6 +2342,113 @@ function easeWeaponToRest(dt) {
   });
 }
 
+/** 重力與垂直速度；回傳這一幀是否著地。 */
+function applyAirPhysics(dt, gravityScale) {
+  player.vy -= JUMP.gravity * gravityScale * dt;
+  hunterGroup.position.y += player.vy * dt;
+  if (hunterGroup.position.y > 0) return false;
+  hunterGroup.position.y = 0;
+  player.vy = 0;
+  return true;
+}
+
+/** 空中移動：保留起跳時的慣性，再朝搖桿方向修正。 */
+function steerInAir(dt, moveVec, moveAmount, control) {
+  const target = tempVectors.toHunter.copy(moveVec).multiplyScalar(player.speed * JUMP.airControl * moveAmount);
+  player.airVelocity.lerp(target, Math.min(1, 3.2 * control * dt));
+  hunterGroup.position.addScaledVector(player.airVelocity, dt);
+  if (moveAmount > 0 && !isLockOn) {
+    hunterGroup.rotation.y = lerpAngle(hunterGroup.rotation.y, Math.atan2(moveVec.x, moveVec.z), Math.min(1, 8 * control * dt));
+  }
+}
+
+/** 空中斬每一幀：揮刀姿勢、身體浮起與命中判定。回傳身體前傾角度。 */
+function updateAirSlash(dt, moveVec, moveAmount) {
+  const slash = AIR_SLASHES[player.airSlashStep];
+  player.timer -= dt;
+  const progress = Math.min(1, 1 - Math.max(0, player.timer) / slash.duration);
+  steerInAir(dt, moveVec, moveAmount, 0.35);
+  const forward = tempVectors.forward.copy(forwardAxis).applyAxisAngle(upAxis, hunterGroup.rotation.y);
+  if (progress < 0.5) hunterGroup.position.addScaledVector(forward, 4.5 * dt);
+
+  if (slash.spin) {
+    weaponPivot.rotation.x = THREE.MathUtils.lerp(weaponPivot.rotation.x, Math.PI * 0.5, Math.min(1, 20 * dt));
+    weaponPivot.rotation.z = -0.35;
+    if (hunterVisual) hunterVisual.rotation.y = -Math.PI * 2 * (1 - Math.pow(1 - progress, 2));
+  } else {
+    weaponPivot.rotation.x = -Math.PI * 0.75 + Math.PI * 1.6 * Math.min(1, progress * 1.5);
+    weaponPivot.rotation.z = player.airSlashStep === 0 ? 0.35 : -0.35;
+  }
+  setWeaponEmissive(0x7fd6ff);
+
+  if (!player.hasHitThisSwing && progress > 0.25 && progress < 0.75) {
+    const profile = WEAPON_PROFILES[weaponMode];
+    const position = hunterGroup.position;
+    const offset = slash.spin ? 0 : profile.strikeOffset * 0.8;
+    const hit = applyStrike({
+      x: position.x + forward.x * offset,
+      z: position.z + forward.z * offset,
+      radius: profile.strikeRadius * slash.radius,
+      bottom: position.y - JUMP.airStrikeBelow,
+      top: position.y + JUMP.airStrikeAbove,
+      baseDamage: profile.lightDamageMin + Math.random() * (profile.lightDamageMax - profile.lightDamageMin),
+      comboMultiplier: slash.damage,
+      sparkColor: 0x9fe3ff
+    });
+    if (hit) player.hasHitThisSwing = true;
+  }
+
+  // 空中斬時下墜比較慢
+  const landed = applyAirPhysics(dt, 0.45);
+  if (landed) {
+    if (hunterVisual) hunterVisual.rotation.y = 0;
+    landHunter();
+    return 0;
+  }
+  if (player.timer <= 0) {
+    player.state = 'airborne';
+    player.airComboTimer = 0.55;
+    if (hunterVisual) hunterVisual.rotation.y = 0;
+    setWeaponEmissive(0x000000);
+  }
+  return 0.18 * Math.sin(progress * Math.PI);
+}
+
+/** 下落斬：先在空中停頓舉刀，再急速下墜；下墜途中碰到魔物也會命中。 */
+function updatePlunge(dt) {
+  weaponPivot.rotation.x = THREE.MathUtils.lerp(weaponPivot.rotation.x, Math.PI * 0.95, Math.min(1, 16 * dt));
+  weaponPivot.rotation.z = 0;
+  setWeaponEmissive(0xffc46a);
+  if (player.plungePhase === 'windup') {
+    player.timer -= dt;
+    if (player.timer <= 0) {
+      player.plungePhase = 'fall';
+      player.vy = -JUMP.plungeFallSpeed * 0.6;
+    }
+    return -0.25;
+  }
+  hunterGroup.position.addScaledVector(player.airVelocity, dt);
+  if (!player.hasHitThisSwing) {
+    const profile = WEAPON_PROFILES[weaponMode];
+    const position = hunterGroup.position;
+    const hit = applyStrike({
+      x: position.x,
+      z: position.z,
+      radius: 2.2,
+      bottom: position.y - 1.5,
+      top: position.y + 1.6,
+      baseDamage: profile.heavyDamageMin + Math.random() * (profile.heavyDamageMax - profile.heavyDamageMin),
+      isHeavy: true,
+      comboMultiplier: 1 + Math.min(0.6, player.plungeHeight * 0.08),
+      staggerBonus: 30,
+      sparkColor: 0xffd27a
+    });
+    if (hit) player.hasHitThisSwing = true;
+  }
+  if (applyAirPhysics(dt, 2.4)) landHunter();
+  return 0.45;
+}
+
 function updatePlayer(dt) {
   if (player.comboTimer > 0) {
     player.comboTimer = Math.max(0, player.comboTimer - dt);
@@ -1914,8 +2465,13 @@ function updatePlayer(dt) {
     }
   }
 
-  // 翻滾無敵時胸甲泛藍光
-  setHunterBodyEmissive(player.state === 'dodge' && player.invincible > 0 ? 0x2b6f9c : 0x000000);
+  if (player.airComboTimer > 0) player.airComboTimer = Math.max(0, player.airComboTimer - dt);
+  if (player.invincible <= 0) player.evadeKind = null;
+  updateChain(dt);
+
+  // 翻滾與二段跳的無敵時間內胸甲泛藍光
+  const evading = (player.state === 'dodge' || player.evadeKind === 'jump') && player.invincible > 0;
+  setHunterBodyEmissive(evading ? 0x2b6f9c : 0x000000);
 
   // 移動向量：鍵盤與觸控搖桿合併後，依鏡頭 Yaw 轉成世界方向
   const moveInput = tempVectors.moveInput.set(touch.move.x, 0, touch.move.y);
@@ -2073,9 +2629,41 @@ function updatePlayer(dt) {
   } else if (player.state === 'technique') {
     rollAngle = 0;
     bodyPitch = updateTechnique(dt, moveVec, moveAmount);
+  } else if (player.state === 'airborne') {
+    steerInAir(dt, moveVec, moveAmount, 1);
+    easeWeaponToRest(dt);
+    if (player.flipTimer > 0) {
+      player.flipTimer = Math.max(0, player.flipTimer - dt);
+      rollAngle = (1 - player.flipTimer / 0.42) * Math.PI * 2;
+      if (player.flipTimer === 0) rollAngle = 0;
+    }
+    bodyPitch = player.vy < 0 ? 0.12 : -0.06;
+    if (applyAirPhysics(dt, 1)) landHunter();
+  } else if (player.state === 'air_slash') {
+    bodyPitch = updateAirSlash(dt, moveVec, moveAmount);
+  } else if (player.state === 'plunge') {
+    bodyPitch = updatePlunge(dt);
+  } else if (player.state === 'land') {
+    // 下落斬著地後的短暫硬直
+    player.timer -= dt;
+    bodyPitch = 0.3 * Math.max(0, player.timer / player.actionDuration);
+    weaponPivot.rotation.x = THREE.MathUtils.lerp(weaponPivot.rotation.x, Math.PI * 0.85, Math.min(1, 20 * dt));
+    if (player.timer <= 0) {
+      player.state = 'idle';
+      setWeaponEmissive(0x000000);
+    }
   }
 
-  if (player.state === 'idle') consumeBufferedAction();
+  // 被打中、咆哮掩耳等非空中狀態時人還在空中：照樣落回地面
+  if (!AIR_STATES.has(player.state) && hunterGroup.position.y > 0) {
+    if (applyAirPhysics(dt, 1)) {
+      player.jumpsUsed = 0;
+      player.airSlashes = 0;
+      audio.playLand(false);
+    }
+  }
+
+  if (player.state === 'idle' || player.state === 'airborne') consumeBufferedAction();
 
   // 身體前後傾：有 GLB 模型時翻滾由模型處理，簡易模型則整個群組一起轉
   if (hunterVisual) {
@@ -2083,7 +2671,7 @@ function updatePlayer(dt) {
   } else {
     hunterGroup.rotation.x = rollAngle !== 0 ? rollAngle : bodyPitch;
   }
-  animateHunterVisual(dt, walking, rollAngle);
+  animateHunterVisual(dt, walking, rollAngle, hunterGroup.position.y > 0.05);
 
   // 獵場邊界：被巨石與樹木圍住的圓形空地，骨骸與倒木無法穿越
   resolveStaticCollisions(hunterGroup.position, 0.6);
@@ -2117,9 +2705,16 @@ function checkHunterAttackHit(isHeavy, chargeLevel = 1, comboMultiplier = 1) {
  */
 function applyStrike({
   x, z, radius, baseDamage, isHeavy = false, chargeMultiplier = 1, comboMultiplier = 1,
-  partMultiplier = 1, staggerBonus = 0, sparkColor = null, quiet = false
+  partMultiplier = 1, staggerBonus = 0, sparkColor = null, quiet = false,
+  bottom = hunterGroup.position.y, top = hunterGroup.position.y + JUMP.groundStrikeTop
 }) {
-  if (monster.state === 'dead' || isMonsterAirborne()) return null;
+  if (monster.state === 'dead' || isMonsterUntargetable()) return null;
+  // 高度判定：飛在空中的嵐翼龍，地面的斬擊碰不到
+  const span = getMonsterSpan();
+  if (!spansOverlap(bottom, top, span.bottom, span.top)) {
+    if (monster.airborne) hintAirborneTarget(x, z, radius);
+    return null;
+  }
   const spine = getMonsterSpine();
   const scale = monsterVariant.scale;
   const hit = resolveMonsterHit({
@@ -2127,9 +2722,9 @@ function applyStrike({
     spine,
     zones: spine.zones,
     radii: {
-      head: MONSTER_BODY.radii.head * scale,
-      body: MONSTER_BODY.radii.body * scale,
-      tail: MONSTER_BODY.radii.tail * scale
+      head: species.body.radii.head * scale,
+      body: species.body.radii.body * scale,
+      tail: species.body.radii.tail * scale
     }
   });
   if (!hit) return null;
@@ -2156,13 +2751,13 @@ function applyStrike({
   const partDamage = finalDamage * partMultiplier * charmMods.partDamage;
 
   // 特效位置：命中點往獵人方向退到身體表面
-  const surface = MONSTER_BODY.radii[hit.zone] * scale * 0.85;
+  const surface = species.body.radii[hit.zone] * scale * 0.85;
   const toHunterX = hunterGroup.position.x - hit.point.x;
   const toHunterZ = hunterGroup.position.z - hit.point.z;
   const toHunterLength = Math.hypot(toHunterX, toHunterZ) || 1;
   const hitCenter = tempVectors.hitCenter.set(
     hit.point.x + (toHunterX / toHunterLength) * surface,
-    (hit.zone === 'head' ? 2.9 : (hit.zone === 'tail' ? 1.9 : 2.3)) * scale,
+    zoneHeight(hit.zone, span),
     hit.point.z + (toHunterZ / toHunterLength) * surface
   );
 
@@ -2176,7 +2771,7 @@ function applyStrike({
       audio.playMonsterHurt();
       triggerScreenShake(0.9, 0.4);
       hud.partBroken('head');
-      hud.callout({ eyebrow: 'PART BROKEN', title: '頭角破壞', duration: 1900 });
+      hud.callout({ eyebrow: 'PART BROKEN', title: species.parts.head.breakTitle, duration: 1900 });
     }
   } else if (hit.zone === 'tail' && !monster.isTailBroken) {
     monster.tailHp -= partDamage;
@@ -2189,18 +2784,21 @@ function applyStrike({
       audio.playMonsterHurt();
       triggerScreenShake(0.9, 0.4);
       hud.partBroken('tail');
-      hud.callout({ eyebrow: 'PART SEVERED', title: '尾部切斷', duration: 1900 });
+      hud.callout({ eyebrow: 'PART SEVERED', title: species.parts.tail.breakTitle, duration: 1900 });
     }
   }
 
   const dealt = Math.min(monster.hp, finalDamage);
   monster.hp = Math.max(0, monster.hp - finalDamage);
   monster.staggerBuildUp += finalDamage + staggerBonus;
+  if (monster.airborne) monster.airDamage += finalDamage + staggerBonus * 0.5;
   monster.hitFlashTimer = isHeavy ? 0.18 : 0.11;
   hunt.damageDealt += dealt;
   hunt.hits += 1;
   hunt.maxHit = Math.max(hunt.maxHit, finalDamage);
   if (hitWeakpoint) hunt.weakpointHits += 1;
+  if (hunterGroup.position.y > 0.5) hunt.aerialHits += 1;
+  registerChainHit();
 
   // 核心打擊反饋：Hitstop (卡肉感) + ScreenShake (震屏) + 火花粒子
   triggerHitstop(isHeavy ? 0.1 : (hitWeakpoint ? 0.07 : (quiet ? 0.035 : 0.05)));
@@ -2216,18 +2814,81 @@ function applyStrike({
     return hit;
   }
 
+  // 飛行中累積足夠傷害（或硬直值）就會被打落
+  if (monster.airborne && monster.state !== 'fall'
+      && (monster.airDamage >= airKnockdownThreshold() || monster.staggerBuildUp >= 200)) {
+    knockMonsterOutOfSky();
+    return hit;
+  }
+
   // 硬直倒地 (Stagger)
-  if (monster.staggerBuildUp >= 200 && monster.state !== 'stagger' && monster.state !== 'roar') {
+  if (monster.staggerBuildUp >= 200 && !monster.airborne
+      && monster.state !== 'stagger' && monster.state !== 'roar' && monster.state !== 'fall') {
     monster.staggerBuildUp = 0;
     endLeapIfAirborne();
     monster.state = 'stagger';
     monster.timer = 2.8;
+    resetMonsterPose();
     setMonsterEmissive(0x000000);
     audio.playMonsterHurt();
     audio.playMonsterStep(true);
-    hud.toast(`${GAME.monsterName}失衡倒地`, { icon: 'down', tone: 'good' });
+    hud.toast(`${species.name}失衡倒地`, { icon: 'down', tone: 'good' });
   }
   return hit;
+}
+
+/** 魔物身體的高度範圍（世界座標）。 */
+const monsterSpan = { bottom: 0, top: 0 };
+function getMonsterSpan() {
+  const scale = monsterVariant.scale;
+  monsterSpan.bottom = monsterGroup.position.y + species.body.bottom * scale;
+  monsterSpan.top = monsterGroup.position.y + species.body.top * scale;
+  return monsterSpan;
+}
+
+/** 命中特效的高度：頭、尾用模型節點的實際位置，身體取中段。 */
+function zoneHeight(zone, span) {
+  if (zone === 'head' && headGroup) return headGroup.getWorldPosition(tempVectors.headWorld).y;
+  if (zone === 'tail' && tailGroup) return tailGroup.getWorldPosition(tempVectors.tailWorld).y;
+  return span.bottom + (span.top - span.bottom) * 0.45;
+}
+
+/** 地面斬擊揮向飛在空中的魔物時，偶爾提示要跳起來打。 */
+let airborneHintAt = -Infinity;
+function hintAirborneTarget(x, z, radius) {
+  if (hunt.elapsed - airborneHintAt < 10) return;
+  const spine = getMonsterSpine();
+  const closest = closestPointOnSegment2DInto(x, z, spine.tail.x, spine.tail.z, spine.head.x, spine.head.z, monsterGapClosest);
+  if (closest.distance > radius + species.body.radii.body * monsterVariant.scale) return;
+  airborneHintAt = hunt.elapsed;
+  hud.toast(`${species.name}在空中：跳躍後空中斬擊才打得到`, { icon: 'info', tone: 'calm', duration: 3200 });
+}
+
+/* ---------- 連擊數 ---------- */
+let chain = { count: 0, timer: 0, best: 0, milestone: false };
+
+function resetChain() {
+  chain = { count: 0, timer: 0, best: 0, milestone: false };
+}
+
+function registerChainHit() {
+  chain = addChainHit({ ...chain, best: hunt.maxChain });
+  hunt.maxChain = chain.best;
+  hud.chain(chain.count);
+  if (chain.milestone) {
+    audio.playChainMilestone(chainTier(chain.count));
+    spawnFloatingText(hunterGroup.position, `${chain.count} 連擊！`, 'note', 3.4, true);
+  }
+}
+
+function updateChain(dt) {
+  chain = tickChain(chain, dt);
+}
+
+/** 被擊中時連擊中斷。 */
+function breakChain() {
+  if (chain.count > 1) hud.chainBroken();
+  chain = { ...chain, count: 0, timer: 0, milestone: false };
 }
 
 /** 連技／秘傳奧義每一幀的動作：踏步、揮刀姿勢與多段判定。回傳身體前傾角度。 */
@@ -2364,28 +3025,33 @@ function triggerPerfectDodge() {
   hud.toast('精準迴避！進入會心狀態', { icon: 'target', tone: 'good', duration: 2600 });
 }
 
-/** 魔物的攻擊判定成立時呼叫：依獵人狀態決定是受傷、被精準迴避，還是暫時無效。 */
 /**
- * 魔物攻擊判定。attack 記錄這一招是否已經結算過（魔物本體的招式用 monster，
- * 棘刺齊射另外記錄），翻滾無敵中被打到則算精準迴避。
+ * 魔物的攻擊判定成立時呼叫：依獵人狀態決定是受傷、被精準迴避，還是暫時無效。
+ * attack 記錄這一招是否已經結算過（魔物本體的招式用 monster，飛行道具與岩刺每一輪另外記錄）；
+ * reach 是這一招打得到的高度，跳得比它高就能躲過（起跳後不久越過算精準迴避）。
  */
-function resolveMonsterAttack(damage, attack = monster) {
+function resolveMonsterAttack(damage, attack = monster, { reach = Infinity } = {}) {
   if (phase !== 'hunting' || attack.hasDealtDamage) return;
-  if (player.invincible > 0) {
-    if (player.state === 'dodge') {
-      attack.hasDealtDamage = true;
-      triggerPerfectDodge();
-    }
+  const outcome = resolveAttackContact({
+    altitude: hunterGroup.position.y,
+    reach: reach * monsterVariant.scale,
+    invincible: player.invincible,
+    evading: player.state === 'dodge' || player.evadeKind === 'jump',
+    sinceJump: hunt.elapsed - player.jumpStartedAt
+  });
+  if (outcome === 'evaded' || outcome === 'ignored') return;
+  attack.hasDealtDamage = true;
+  if (outcome === 'perfect') {
+    triggerPerfectDodge();
     return;
   }
-  attack.hasDealtDamage = true;
   damagePlayer(Math.round(damage * monsterVariant.damage));
 }
 
 /* ==============================================================
    9. 魔物 AI 與行為狀態機 (Monster AI, Roar, Enrage)
    ============================================================== */
-const TELEGRAPH_STATES = new Set(['telegraph_charge', 'telegraph_spin', 'telegraph_leap', 'telegraph_volley']);
+const isTelegraphState = (state) => state.startsWith('telegraph_');
 const isMonsterAirborne = () => monster.state === 'leap';
 
 /** 被打倒或咆哮時中斷飛撲：落回地面並收起落點預警。 */
@@ -2404,63 +3070,26 @@ function advanceMonsterSteps(amount, heavy) {
   if (Math.floor(monster.stepPhase) !== before) audio.playMonsterStep(heavy);
 }
 
-/** 依出招選擇進入對應的前搖狀態。 */
-function beginMonsterAttack(attack, toHunter) {
-  const telegraph = monsterVariant.telegraph * (monster.isEnraged ? 0.7 : 1);
-  monster.recentAttacks.unshift(attack);
-  monster.recentAttacks.length = Math.min(monster.recentAttacks.length, 3);
-  monster.hasDealtDamage = false;
-  if (attack === 'spin') {
-    monster.state = 'telegraph_spin';
-    monster.timer = 0.7 * telegraph;
-  } else if (attack === 'leap') {
-    monster.state = 'telegraph_leap';
-    monster.timer = 0.95 * telegraph;
-    monster.leapTelegraph = monster.timer;
-    monster.leapTo.set(hunterGroup.position.x, 0, hunterGroup.position.z);
-    clampToArena(monster.leapTo, ARENA.monsterRadius);
-    leapMarker.visible = true;
-    setGroundMarkerOpacity(leapMarker, 0);
-  } else if (attack === 'volley') {
-    monster.state = 'telegraph_volley';
-    monster.timer = 0.8 * telegraph;
-  } else {
-    monster.state = 'telegraph_charge';
-    monster.timer = 0.85 * telegraph;
-    monster.chainCharges = 0;
-    monster.chargeDir.copy(toHunter.lengthSq() > 0 ? toHunter.normalize() : forwardAxis);
-  }
-  audio.playTelegraph(attack, monster.isEnraged);
-}
-
 /** 背棘齊射：一根瞄準獵人，其餘散落在周圍，落地前地面會亮出紫色圓圈。 */
 function launchSpikeVolley() {
   const count = monster.isEnraged ? 5 : 3;
-  spikeVolley.hasDealtDamage = false;
+  const volley = { hasDealtDamage: false };
   const origin = headGroup.getWorldPosition(tempVectors.headWorld);
   origin.y = Math.max(origin.y, 3.5);
+  const target = tempVectors.hitCenter;
   for (let index = 0; index < count; index++) {
-    const spike = acquireSpike();
-    spike.from.copy(origin);
     if (index === 0) {
-      spike.to.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+      target.set(hunterGroup.position.x, 0, hunterGroup.position.z);
     } else {
       const angle = Math.random() * Math.PI * 2;
       const distance = 2.8 + Math.random() * 4.6;
-      spike.to.set(
+      target.set(
         hunterGroup.position.x + Math.cos(angle) * distance,
         0,
         hunterGroup.position.z + Math.sin(angle) * distance
       );
     }
-    clampToArena(spike.to, ARENA.radius - 1);
-    spike.to.y = 0;
-    spike.delay = index * 0.07;
-    spike.elapsed = 0;
-    spike.marker.position.set(spike.to.x, GROUND_MARKER_Y, spike.to.z);
-    spike.marker.scale.setScalar(SPIKE_RADIUS);
-    setGroundMarkerOpacity(spike.marker, 0);
-    activeSpikes.push(spike);
+    launchProjectile('spike', origin, target, index * 0.07, volley);
   }
   audio.playSpikeVolley(count);
 }
@@ -2468,19 +3097,23 @@ function launchSpikeVolley() {
 function updateSpikes(dt) {
   for (let index = activeSpikes.length - 1; index >= 0; index--) {
     const spike = activeSpikes[index];
+    const config = spike.config;
     spike.elapsed += dt;
     const appear = Math.min(1, spike.elapsed / 0.25);
     setGroundMarkerOpacity(spike.marker, appear * (0.65 + 0.2 * Math.sin(simElapsed * 24)));
-    const t = (spike.elapsed - spike.delay) / SPIKE_FLIGHT;
+    const t = (spike.elapsed - spike.delay) / config.flight;
     if (t < 0) continue;
     if (t >= 1) {
       tempVectors.hitCenter.set(spike.to.x, 0.4, spike.to.z);
-      particleSystem.spawnShockwave(spike.to, 4.5, SPIKE_COLOR);
-      particleSystem.spawnHitSparks(tempVectors.hitCenter, 6, false, SPIKE_COLOR);
-      audio.playSpikeImpact();
+      particleSystem.spawnShockwave(spike.to, config.shockwave, config.color);
+      particleSystem.spawnHitSparks(tempVectors.hitCenter, 6, false, config.color);
+      if (spike.kind === 'orb') audio.playOrbImpact();
+      else audio.playSpikeImpact();
       const dx = hunterGroup.position.x - spike.to.x;
       const dz = hunterGroup.position.z - spike.to.z;
-      if (Math.hypot(dx, dz) < SPIKE_RADIUS + 0.45) resolveMonsterAttack(14, spikeVolley);
+      if (Math.hypot(dx, dz) < config.radius + 0.45) {
+        resolveMonsterAttack(config.damage, spike.volley, { reach: config.reach });
+      }
       releaseSpike(spike);
       activeSpikes.splice(index, 1);
       continue;
@@ -2488,23 +3121,295 @@ function updateSpikes(dt) {
     // 拋物線軌跡，尖端沿飛行方向
     const arc = (time) => spikeLookAhead.set(
       THREE.MathUtils.lerp(spike.from.x, spike.to.x, time),
-      THREE.MathUtils.lerp(spike.from.y, 0.3, time) + Math.sin(time * Math.PI) * 6,
+      THREE.MathUtils.lerp(spike.from.y, 0.3, time) + Math.sin(time * Math.PI) * config.arc,
       THREE.MathUtils.lerp(spike.from.z, spike.to.z, time)
     );
     spike.mesh.visible = true;
     spike.mesh.position.copy(arc(t));
-    spike.mesh.lookAt(arc(Math.min(1, t + 0.03)));
+    if (spike.kind === 'orb') {
+      spike.mesh.rotation.y += dt * 9;
+      spike.mesh.scale.setScalar(1 + Math.sin(simElapsed * 30) * 0.08);
+    } else {
+      spike.mesh.lookAt(arc(Math.min(1, t + 0.03)));
+    }
   }
 }
 
+/** 嵐翼龍的風彈：一顆一顆朝獵人吐出，後面幾顆會預判獵人移動的方向。 */
+function launchWindOrb(index, volley) {
+  const origin = headGroup.getWorldPosition(tempVectors.headWorld);
+  const target = tempVectors.hitCenter.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+  if (index > 0) {
+    target.x += moveInputForVisual.x * player.speed * 0.45 + (Math.random() - 0.5) * 3;
+    target.z += moveInputForVisual.z * player.speed * 0.45 + (Math.random() - 0.5) * 3;
+  }
+  launchProjectile('orb', origin, target, 0, volley);
+  audio.playWindOrb();
+}
+
+/** 岩刺：從魔物前方沿著直線依序竄出，同一排最多命中一次。 */
+function launchRockLine() {
+  const count = monster.isEnraged ? 8 : 6;
+  const volley = { hasDealtDamage: false };
+  const yaw = monsterGroup.rotation.y;
+  const forwardX = Math.sin(yaw);
+  const forwardZ = Math.cos(yaw);
+  const start = 4.2 * monsterVariant.scale;
+  for (let index = 0; index < count; index++) {
+    const distance = start + index * 2.4;
+    const x = monsterGroup.position.x + forwardX * distance;
+    const z = monsterGroup.position.z + forwardZ * distance;
+    spawnRock(x, z, 0.42 + index * 0.11, volley);
+  }
+}
+
+function updateRocks(dt) {
+  for (let index = activeRocks.length - 1; index >= 0; index--) {
+    const rock = activeRocks[index];
+    rock.elapsed += dt;
+    const local = rock.elapsed - rock.delay;
+    if (local < 0) {
+      // 竄出前地面先亮出圓圈
+      setGroundMarkerOpacity(rock.marker, Math.min(0.85, rock.elapsed * 2.4) * (0.75 + 0.25 * Math.sin(simElapsed * 22)));
+      continue;
+    }
+    if (!rock.risen) {
+      rock.risen = true;
+      rock.mesh.visible = true;
+      audio.playRockSpike();
+      particleSystem.spawnHitSparks(tempVectors.hitCenter.set(rock.mesh.position.x, 0.4, rock.mesh.position.z), 6, false, 0x9a7a52);
+      const dx = hunterGroup.position.x - rock.mesh.position.x;
+      const dz = hunterGroup.position.z - rock.mesh.position.z;
+      if (phase === 'hunting' && Math.hypot(dx, dz) < ROCK_RADIUS + 0.45) {
+        resolveMonsterAttack(20, rock.volley, { reach: 1.6 });
+      }
+    }
+    const rise = Math.min(1, local / 0.12);
+    const sink = Math.max(0, (local - 0.9) / 0.35);
+    rock.mesh.position.y = -ROCK_HEIGHT * (1 - rise) - ROCK_HEIGHT * sink;
+    setGroundMarkerOpacity(rock.marker, Math.max(0, 0.6 - local * 1.5));
+    if (sink >= 1) {
+      releaseRock(rock);
+      activeRocks.splice(index, 1);
+    }
+  }
+}
+
+/** 依出招選擇進入對應的前搖狀態。 */
+function beginMonsterAttack(attack, toHunter) {
+  const telegraph = monsterVariant.telegraph * (monster.isEnraged ? 0.7 : 1);
+  monster.recentAttacks.unshift(attack);
+  monster.recentAttacks.length = Math.min(monster.recentAttacks.length, 3);
+  monster.hasDealtDamage = false;
+  const faceDir = toHunter.lengthSq() > 0 ? tempVectors.toBoss.copy(toHunter).normalize() : forwardAxis;
+  let sound = attack;
+  switch (attack) {
+    case 'spin':
+      monster.state = 'telegraph_spin';
+      monster.timer = 0.7 * telegraph;
+      break;
+    case 'leap':
+      monster.state = 'telegraph_leap';
+      monster.timer = 0.95 * telegraph;
+      monster.leapTelegraph = monster.timer;
+      monster.leapTo.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+      clampToArena(monster.leapTo, ARENA.monsterRadius);
+      leapMarker.visible = true;
+      setGroundMarkerOpacity(leapMarker, 0);
+      break;
+    case 'volley':
+      monster.state = 'telegraph_volley';
+      monster.timer = 0.8 * telegraph;
+      break;
+    case 'bite':
+      monster.state = 'telegraph_bite';
+      monster.timer = 0.55 * telegraph;
+      break;
+    case 'takeoff':
+      monster.state = 'takeoff';
+      monster.timer = TAKEOFF_DURATION;
+      monster.airborne = true;
+      monster.airTime = 0;
+      monster.airDamage = 0;
+      monster.orbitAngle = Math.atan2(-toHunter.z, -toHunter.x);
+      particleSystem.spawnShockwave(monsterGroup.position, 10, 0xd8f0ea);
+      audio.playWingFlap(true);
+      break;
+    case 'dive':
+      monster.state = 'telegraph_dive';
+      monster.timer = 1.0 * telegraph;
+      monster.attackTelegraph = monster.timer;
+      monster.attackTarget.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+      diveMarker.visible = true;
+      setGroundMarkerOpacity(diveMarker, 0);
+      break;
+    case 'gust':
+      monster.state = 'telegraph_gust';
+      monster.timer = 0.85 * telegraph;
+      break;
+    case 'orb':
+      monster.state = 'telegraph_orb';
+      monster.timer = 0.7 * telegraph;
+      break;
+    case 'land':
+      monster.state = 'landing';
+      monster.timer = LANDING_DURATION;
+      monster.attackFrom.copy(monsterGroup.position);
+      sound = 'takeoff';
+      break;
+    case 'drill':
+      monster.state = 'telegraph_drill';
+      monster.timer = 0.75 * telegraph;
+      break;
+    case 'roll':
+      monster.state = 'telegraph_roll';
+      monster.timer = 0.9 * telegraph;
+      monster.chargeDir.copy(faceDir);
+      break;
+    case 'rocks':
+      monster.state = 'telegraph_rocks';
+      monster.timer = 0.8 * telegraph;
+      break;
+    case 'burrow':
+      monster.state = 'dig';
+      monster.timer = DIG_DURATION;
+      audio.playBurrowRumble(true);
+      break;
+    default:
+      monster.state = 'telegraph_charge';
+      monster.timer = 0.85 * telegraph;
+      monster.chainCharges = 0;
+      monster.chargeDir.copy(faceDir);
+      sound = 'charge';
+      break;
+  }
+  audio.playTelegraph(sound, monster.isEnraged);
+}
+
+/* ---------- 嵐翼龍與岩鑽甲龍的共用工具 ---------- */
+const TAKEOFF_DURATION = 1.0;
+const LANDING_DURATION = 1.0;
+const DIVE_DURATION = 0.55;
+const DIVE_RADIUS = 4.2;
+const DIG_DURATION = 1.1;
+const FLYING_STATES = new Set([
+  'takeoff', 'hover', 'telegraph_dive', 'dive', 'telegraph_gust', 'gust', 'telegraph_orb', 'orb', 'landing', 'fall'
+]);
+
+/** 招式進度 0 → 1（timer 從 duration 倒數到 0）。 */
+const stateProgress = (duration) => THREE.MathUtils.clamp(1 - monster.timer / duration, 0, 1);
+
+/** 魔物回到待命：飛在空中時繼續盤旋，在地面則追擊獵人。 */
+function resumeMonster(timer) {
+  monster.state = monster.airborne ? 'hover' : 'chase';
+  monster.timer = timer;
+}
+
+/** 把翻滾、蜷縮等改動過的模型姿勢恢復原狀。 */
+function resetMonsterPose() {
+  const model = activeMonsterVisual.model;
+  model.position.set(0, 0, 0);
+  model.rotation.set(0, 0, 0);
+  model.scale.set(1, 1, 1);
+  model.visible = true;
+}
+
+/** 飛行中累積到這麼多傷害就會被打落（依個體體力倍率調整）。 */
+const airKnockdownThreshold = () => (species.flight ? species.flight.knockdown * (monster.maxHp / species.hp) : Infinity);
+
+function knockMonsterOutOfSky() {
+  monster.state = 'fall';
+  monster.timer = 0;
+  monster.fallSpeed = 0;
+  monster.airDamage = 0;
+  monster.staggerBuildUp = 0;
+  monster.orbsLeft = 0;
+  diveMarker.visible = false;
+  setMonsterEmissive(0x000000);
+  audio.playMonsterHurt();
+  triggerHitstop(0.12);
+  hud.callout({ eyebrow: 'KNOCKED DOWN', title: '擊落', sub: species.name, duration: 1700 });
+}
+
+/** 潛地中的岩鑽甲龍被下落斬震出地面：直接陷入倒地。 */
+function forceMonsterOutOfGround() {
+  monsterGroup.position.y = 0;
+  burrowMound.visible = false;
+  eruptMarker.visible = false;
+  monster.state = 'stagger';
+  monster.timer = 3.2;
+  monster.staggerBuildUp = 0;
+  resetMonsterPose();
+  particleSystem.spawnShockwave(monsterGroup.position, 12, 0xc9a26a);
+  particleSystem.spawnHitSparks(tempVectors.hitCenter.set(monsterGroup.position.x, 1.2, monsterGroup.position.z), 24, true, 0x9a7a52);
+  audio.playErupt();
+  audio.playMonsterHurt();
+  triggerScreenShake(1.0, 0.45);
+  hud.callout({ eyebrow: 'FORCED OUT', title: '震出地面', sub: species.name, duration: 1800 });
+}
+
+const isMonsterUnderground = () => monster.state === 'underground' || monster.state === 'telegraph_erupt'
+  || (monster.state === 'dig' && monsterGroup.position.y < -1.2);
+/** 飛撲途中與潛在地底時打不到（飛行中則交給高度判定）。 */
+const isMonsterUntargetable = () => monster.state === 'leap' || isMonsterUnderground();
+
+/** 讓魔物往目標點移動一段距離（不超過剩下的距離）。 */
+function moveMonsterToward(x, z, speed, dt) {
+  const dx = x - monsterGroup.position.x;
+  const dz = z - monsterGroup.position.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.01) return 0;
+  const step = Math.min(distance, speed * dt);
+  monsterGroup.position.x += (dx / distance) * step;
+  monsterGroup.position.z += (dz / distance) * step;
+  return distance;
+}
+
+function faceMonsterToward(x, z, rate, dt) {
+  const dx = x - monsterGroup.position.x;
+  const dz = z - monsterGroup.position.z;
+  if (dx * dx + dz * dz < 0.04) return;
+  monsterGroup.rotation.y = lerpAngle(monsterGroup.rotation.y, Math.atan2(dx, dz), Math.min(1, rate * dt));
+}
+
+function easeMonsterAltitude(target, rate, dt) {
+  monsterGroup.position.y = THREE.MathUtils.lerp(monsterGroup.position.y, target, Math.min(1, rate * dt));
+}
+
+/** 嵐翼龍盤旋：以獵人為圓心繞圈，保持一段距離並面向獵人。 */
+function hoverAroundHunter(dt, speedMult, altitude) {
+  const flight = species.flight;
+  monster.orbitAngle += dt * 0.34 * (monster.isEnraged ? 1.45 : 1);
+  const radius = flight.orbitDistance * monsterVariant.scale;
+  const targetX = hunterGroup.position.x + Math.cos(monster.orbitAngle) * radius;
+  const targetZ = hunterGroup.position.z + Math.sin(monster.orbitAngle) * radius;
+  moveMonsterToward(targetX, targetZ, 9.5 * speedMult, dt);
+  faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 4, dt);
+  easeMonsterAltitude(altitude + Math.sin(simElapsed * 1.7) * 0.35, 2.4, dt);
+}
+
+/** 振翅聲：飛行中依拍動頻率發出。 */
+function advanceWingbeats(dt, rate, strong = false) {
+  const before = Math.floor(monster.flapPhase);
+  monster.flapPhase += dt * rate;
+  if (Math.floor(monster.flapPhase) !== before) audio.playWingFlap(strong);
+}
+
+/** 魔物衝撞類招式（衝撞、岩鑽突刺、滾動）碰到獵人的判定。 */
+function checkBodyContact(damage, reach, margin = 0.9) {
+  if (!monster.hasDealtDamage && measureMonsterGap().gap < margin) resolveMonsterAttack(damage, monster, { reach });
+}
+
 function updateMonster(dt) {
-  animateMonsterVisual();
+  animateMonsterVisual(dt);
   updateEnrageAura(dt);
   updateMonsterTelegraph(dt);
   updateSpikes(dt);
+  updateRocks(dt);
+  updateBurrowVisuals(dt);
 
   if (monster.state === 'dead') {
-    // 討伐完成：側身倒下後不再行動
+    // 討伐完成：側身倒下後不再行動（飛在空中時摔落地面）
     monster.timer += dt;
     monsterGroup.rotation.z = THREE.MathUtils.lerp(monsterGroup.rotation.z, 1.3, Math.min(1, 3 * dt));
     monsterGroup.rotation.x = THREE.MathUtils.lerp(monsterGroup.rotation.x, 0, Math.min(1, 6 * dt));
@@ -2522,7 +3427,7 @@ function updateMonster(dt) {
   if (phase !== 'hunting') {
     monsterGroup.rotation.z = THREE.MathUtils.lerp(monsterGroup.rotation.z, 0, Math.min(1, 6 * dt));
     monsterGroup.rotation.x = THREE.MathUtils.lerp(monsterGroup.rotation.x, 0, Math.min(1, 6 * dt));
-    monsterGroup.position.y = THREE.MathUtils.lerp(monsterGroup.position.y, 0, Math.min(1, 8 * dt));
+    if (!monster.airborne) monsterGroup.position.y = THREE.MathUtils.lerp(monsterGroup.position.y, 0, Math.min(1, 8 * dt));
     if (monster.hitFlashTimer > 0) {
       monster.hitFlashTimer = Math.max(0, monster.hitFlashTimer - dt);
     }
@@ -2534,10 +3439,13 @@ function updateMonster(dt) {
   toHunter.y = 0;
   const dist = toHunter.length();
   const scale = monsterVariant.scale;
+  if (monster.airborne) monster.airTime += dt;
+  else monster.groundTime += dt;
 
-  // 體力降到門檻時咆哮並進入狂暴（門檻依個體而異）；飛在空中時等落地
+  // 體力降到門檻時咆哮並進入狂暴（門檻依個體而異）；只在沒有出招的空檔咆哮
   const [firstRoar, secondRoar] = monsterVariant.enrage;
-  if (!isMonsterAirborne() && monster.state !== 'stagger' &&
+  const canRoar = monster.state === 'chase' || monster.state === 'hover' || monster.state === 'cooldown';
+  if (canRoar &&
       ((monster.hp <= monster.maxHp * firstRoar && !monster.hasRoared60) ||
       (monster.hp <= monster.maxHp * secondRoar && !monster.hasRoared25))) {
     if (!monster.hasRoared60) monster.hasRoared60 = true;
@@ -2547,21 +3455,24 @@ function updateMonster(dt) {
     return;
   }
 
-  // 怒氣計時
+  // 怒氣計時；潛在地底時眼睛的紅光一併熄滅
+  const hidden = monsterGroup.position.y < -2;
   if (monster.isEnraged) {
     monster.enrageTimer -= dt;
-    eyeLightL.intensity = 2.5;
-    eyeLightR.intensity = 2.5;
+    eyeLightL.intensity = hidden ? 0 : 2.5;
+    eyeLightR.intensity = hidden ? 0 : 2.5;
     if (monster.enrageTimer <= 0) {
       monster.isEnraged = false;
       eyeLightL.intensity = 0;
       eyeLightR.intensity = 0;
-      hud.toast(`${GAME.monsterName}的狂暴平息了`, { icon: 'rage', tone: 'calm' });
+      hud.toast(`${species.name}的狂暴平息了`, { icon: 'rage', tone: 'calm' });
     }
   }
 
   const speedMult = (monster.isEnraged ? 1.35 : 1.0) * monsterVariant.speed;
   const heavySteps = monsterVariant.scale > 1.05;
+  const flight = species.flight;
+  const burrow = species.burrow;
   let targetRoll = 0;
   let targetPitch = 0;
 
@@ -2569,10 +3480,13 @@ function updateMonster(dt) {
   if (monster.state === 'roar') {
     monster.timer -= dt;
     monsterGroup.rotation.x = Math.sin(monster.timer * 20) * 0.05; // 仰天長嘯時全身震顫
+    if (monster.airborne) {
+      easeMonsterAltitude(flight.hoverAltitude, 2, dt);
+      advanceWingbeats(dt, 1.8);
+    }
     if (monster.timer <= 0) {
       monsterGroup.rotation.x = 0;
-      monster.state = 'chase';
-      monster.timer = 1.0;
+      resumeMonster(1.0);
     }
   } else if (monster.state === 'chase') {
     monster.timer -= dt;
@@ -2591,9 +3505,13 @@ function updateMonster(dt) {
     const reach = dist / scale;
     if ((reach < 7.6 && monster.timer <= 0.4) || monster.timer <= 0) {
       const attack = chooseMonsterAttack({
+        species: species.id,
         distance: reach,
         enraged: monster.isEnraged,
-        recent: monster.recentAttacks
+        recent: monster.recentAttacks,
+        airborne: false,
+        groundTime: monster.groundTime,
+        airLimit: flight?.airTime
       });
       beginMonsterAttack(attack, toHunter);
     }
@@ -2620,10 +3538,7 @@ function updateMonster(dt) {
     monster.timer -= dt;
     monsterGroup.position.addScaledVector(monster.chargeDir, 28 * speedMult * dt);
     advanceMonsterSteps(dt * 6.5, true);
-
-    if (!monster.hasDealtDamage && measureMonsterGap().gap < 0.9) {
-      resolveMonsterAttack(32);
-    }
+    checkBodyContact(32, 3.6);
 
     // 撞上獵場邊緣的岩壁就停下來，留下較長的破綻
     const hitBoundary = clampToArena(monsterGroup.position, ARENA.monsterRadius);
@@ -2660,11 +3575,11 @@ function updateMonster(dt) {
     monster.timer -= dt;
     monsterGroup.rotation.y += (monster.isTailBroken ? 12 : 16) * dt;
 
-    // 若尾巴被切斷，甩尾半徑縮小；體型越大甩得越遠
-    const spinRadius = (monster.isTailBroken ? 5.8 : ATTACK_RANGES.spinReach) * scale;
-    const currentDist = hunterGroup.position.distanceTo(monsterGroup.position);
+    // 若尾巴被切斷，甩尾半徑縮小；體型越大甩得越遠；跳得夠高可以躲過
+    const spinRadius = (monster.isTailBroken ? species.reach.spinBroken : species.reach.spin) * scale;
+    const currentDist = Math.hypot(toHunter.x, toHunter.z);
     if (!monster.hasDealtDamage && currentDist < spinRadius) {
-      resolveMonsterAttack(monster.isTailBroken ? 18 : 26);
+      resolveMonsterAttack(monster.isTailBroken ? 18 : 26, monster, { reach: species.reach.spinHeight });
     }
 
     if (monster.timer <= 0) {
@@ -2678,11 +3593,7 @@ function updateMonster(dt) {
       monster.leapTo.set(hunterGroup.position.x, 0, hunterGroup.position.z);
       clampToArena(monster.leapTo, ARENA.monsterRadius);
     }
-    monsterGroup.rotation.y = lerpAngle(
-      monsterGroup.rotation.y,
-      Math.atan2(monster.leapTo.x - monsterGroup.position.x, monster.leapTo.z - monsterGroup.position.z),
-      Math.min(1, 8 * dt)
-    );
+    faceMonsterToward(monster.leapTo.x, monster.leapTo.z, 8, dt);
     targetPitch = 0.16;
     setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? 0xff7043 : 0x000000);
     const leapRadius = ATTACK_RANGES.leapRadius * scale;
@@ -2701,7 +3612,7 @@ function updateMonster(dt) {
     }
   } else if (monster.state === 'leap') {
     monster.timer -= dt;
-    const t = Math.min(1, 1 - Math.max(0, monster.timer) / LEAP_DURATION);
+    const t = stateProgress(LEAP_DURATION);
     const eased = t * t * (3 - 2 * t);
     monsterGroup.position.x = THREE.MathUtils.lerp(monster.leapFrom.x, monster.leapTo.x, eased);
     monsterGroup.position.z = THREE.MathUtils.lerp(monster.leapFrom.z, monster.leapTo.z, eased);
@@ -2720,16 +3631,14 @@ function updateMonster(dt) {
       audio.playLeapImpact();
       const dx = hunterGroup.position.x - monster.leapTo.x;
       const dz = hunterGroup.position.z - monster.leapTo.z;
-      if (Math.hypot(dx, dz) < leapRadius) resolveMonsterAttack(30);
+      if (Math.hypot(dx, dz) < leapRadius) resolveMonsterAttack(30, monster, { reach: 2.4 });
       // 落地後的硬直比其他招式長，是反擊的好時機
       monster.state = 'cooldown';
       monster.timer = monster.isEnraged ? 0.9 : 1.6;
     }
   } else if (monster.state === 'telegraph_volley') {
     monster.timer -= dt;
-    if (dist > 0.2) {
-      monsterGroup.rotation.y = lerpAngle(monsterGroup.rotation.y, Math.atan2(toHunter.x, toHunter.z), Math.min(1, 6 * dt));
-    }
+    if (dist > 0.2) faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 6, dt);
     targetPitch = -0.3;
     setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? SPIKE_COLOR : 0x000000);
     if (monster.timer <= 0) {
@@ -2745,12 +3654,352 @@ function updateMonster(dt) {
       monster.state = 'cooldown';
       monster.timer = monster.isEnraged ? 0.7 : 1.3;
     }
+
+  /* ---------- 嵐翼龍：地面 ---------- */
+  } else if (monster.state === 'telegraph_bite') {
+    monster.timer -= dt;
+    faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 8, dt);
+    monsterGroup.position.addScaledVector(tempVectors.forward.set(Math.sin(monsterGroup.rotation.y), 0, Math.cos(monsterGroup.rotation.y)), -1.5 * dt);
+    targetPitch = -0.12;
+    setMonsterEmissive((Math.floor(monster.timer * 18) % 2 === 0) ? 0xff3b3b : 0x000000);
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'bite';
+      monster.timer = 0.38;
+      monster.hasDealtDamage = false;
+      audio.playWingWhoosh(monster.isEnraged);
+    }
+  } else if (monster.state === 'bite') {
+    monster.timer -= dt;
+    const forward = tempVectors.forward.set(Math.sin(monsterGroup.rotation.y), 0, Math.cos(monsterGroup.rotation.y));
+    if (monster.timer > 0.12) monsterGroup.position.addScaledVector(forward, 15 * speedMult * dt);
+    targetPitch = 0.2;
+    checkBodyContact(24, 3.5, 1.1);
+    if (monster.timer <= 0) {
+      monster.state = 'cooldown';
+      monster.timer = monster.isEnraged ? 0.6 : 1.0;
+    }
+
+  /* ---------- 嵐翼龍：空中 ---------- */
+  } else if (monster.state === 'takeoff') {
+    monster.timer -= dt;
+    const t = stateProgress(TAKEOFF_DURATION);
+    monsterGroup.position.y = flight.hoverAltitude * (t * t * (3 - 2 * t));
+    targetPitch = -0.18;
+    advanceWingbeats(dt, 2.6, true);
+    if (monster.timer <= 0) {
+      monster.state = 'hover';
+      monster.timer = 1.2;
+    }
+  } else if (monster.state === 'hover') {
+    monster.timer -= dt;
+    hoverAroundHunter(dt, speedMult, flight.hoverAltitude);
+    advanceWingbeats(dt, 1.6);
+    targetPitch = 0.08;
+    if (monster.timer <= 0) {
+      const attack = chooseMonsterAttack({
+        species: species.id,
+        distance: dist / scale,
+        enraged: monster.isEnraged,
+        recent: monster.recentAttacks,
+        airborne: true,
+        airTime: monster.airTime,
+        airLimit: flight.airTime
+      });
+      beginMonsterAttack(attack, toHunter);
+    }
+  } else if (monster.state === 'telegraph_dive') {
+    monster.timer -= dt;
+    // 先爬升到高處，前 60% 追蹤獵人位置，之後鎖定落點
+    if (monster.timer > monster.attackTelegraph * 0.4) {
+      monster.attackTarget.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+      clampToArena(monster.attackTarget, ARENA.monsterRadius);
+    }
+    easeMonsterAltitude(flight.diveAltitude, 2.2, dt);
+    faceMonsterToward(monster.attackTarget.x, monster.attackTarget.z, 6, dt);
+    advanceWingbeats(dt, 2.2, true);
+    targetPitch = -0.3;
+    setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? DIVE_COLOR : 0x000000);
+    diveMarker.position.set(monster.attackTarget.x, GROUND_MARKER_Y, monster.attackTarget.z);
+    diveMarker.scale.setScalar(DIVE_RADIUS * scale * (0.96 + Math.sin(simElapsed * 18) * 0.04));
+    setGroundMarkerOpacity(diveMarker, Math.min(0.85, diveMarker.material.opacity + dt * 3));
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'dive';
+      monster.timer = DIVE_DURATION;
+      monster.hasDealtDamage = false;
+      monster.attackFrom.copy(monsterGroup.position);
+      audio.playDiveScreech();
+    }
+  } else if (monster.state === 'dive') {
+    monster.timer -= dt;
+    const t = stateProgress(DIVE_DURATION);
+    const eased = t * t;
+    monsterGroup.position.x = THREE.MathUtils.lerp(monster.attackFrom.x, monster.attackTarget.x, eased);
+    monsterGroup.position.z = THREE.MathUtils.lerp(monster.attackFrom.z, monster.attackTarget.z, eased);
+    monsterGroup.position.y = THREE.MathUtils.lerp(monster.attackFrom.y, 0, eased);
+    targetPitch = 0.45;
+    setGroundMarkerOpacity(diveMarker, 0.7 + Math.sin(simElapsed * 26) * 0.15);
+    if (monster.timer <= 0) {
+      monsterGroup.position.copy(monster.attackTarget);
+      monsterGroup.position.y = 0;
+      diveMarker.visible = false;
+      monster.airborne = false;
+      monster.groundTime = 0;
+      particleSystem.spawnShockwave(monster.attackTarget, DIVE_RADIUS * scale * 1.8, DIVE_COLOR);
+      triggerScreenShake(0.95, 0.4);
+      audio.playLeapImpact();
+      const dx = hunterGroup.position.x - monster.attackTarget.x;
+      const dz = hunterGroup.position.z - monster.attackTarget.z;
+      if (Math.hypot(dx, dz) < DIVE_RADIUS * scale) resolveMonsterAttack(30, monster, { reach: 2.6 });
+      // 俯衝落地後在地面喘息，是地面攻擊的好機會
+      monster.state = 'cooldown';
+      monster.timer = monster.isEnraged ? 1.0 : 1.7;
+    }
+  } else if (monster.state === 'telegraph_gust') {
+    monster.timer -= dt;
+    easeMonsterAltitude(3.2, 2.5, dt);
+    faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 6, dt);
+    advanceWingbeats(dt, 2.4, true);
+    targetPitch = -0.35;
+    setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? DIVE_COLOR : 0x000000);
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'gust';
+      monster.timer = 0.45;
+      monster.hasDealtDamage = false;
+      audio.playGust();
+      const ground = tempVectors.hitCenter.set(monsterGroup.position.x, 0, monsterGroup.position.z);
+      particleSystem.spawnShockwave(ground, ATTACK_RANGES.gustRadius * scale * 1.6, DIVE_COLOR);
+      if (dist < ATTACK_RANGES.gustRadius * scale) resolveMonsterAttack(18, monster, { reach: 1.5 });
+    }
+  } else if (monster.state === 'gust') {
+    monster.timer -= dt;
+    targetPitch = -0.2;
+    advanceWingbeats(dt, 2.4);
+    if (monster.timer <= 0) resumeMonster(1.0);
+  } else if (monster.state === 'telegraph_orb') {
+    monster.timer -= dt;
+    easeMonsterAltitude(3.8, 2.5, dt);
+    faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 7, dt);
+    advanceWingbeats(dt, 1.8);
+    targetPitch = -0.15;
+    setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? ORB_COLOR : 0x000000);
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'orb';
+      monster.orbsLeft = monster.isEnraged ? 5 : 3;
+      monster.orbTimer = 0;
+      monster.orbVolley = { hasDealtDamage: false };
+      monster.timer = monster.orbsLeft * 0.2 + 0.5;
+    }
+  } else if (monster.state === 'orb') {
+    monster.timer -= dt;
+    monster.orbTimer -= dt;
+    faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 5, dt);
+    advanceWingbeats(dt, 1.8);
+    targetPitch = 0.1;
+    if (monster.orbsLeft > 0 && monster.orbTimer <= 0) {
+      const index = (monster.isEnraged ? 5 : 3) - monster.orbsLeft;
+      launchWindOrb(index, monster.orbVolley);
+      monster.orbsLeft -= 1;
+      monster.orbTimer = 0.2;
+    }
+    if (monster.timer <= 0) resumeMonster(1.1);
+  } else if (monster.state === 'landing') {
+    monster.timer -= dt;
+    const t = stateProgress(LANDING_DURATION);
+    monsterGroup.position.y = monster.attackFrom.y * (1 - t * t * (3 - 2 * t));
+    targetPitch = -0.2;
+    advanceWingbeats(dt, 2.2, true);
+    if (monster.timer <= 0) {
+      monsterGroup.position.y = 0;
+      monster.airborne = false;
+      monster.groundTime = 0;
+      particleSystem.spawnShockwave(monsterGroup.position, 9, 0xd8f0ea);
+      audio.playMonsterStep(true);
+      monster.state = 'cooldown';
+      monster.timer = 0.8;
+    }
+  } else if (monster.state === 'fall') {
+    // 被打落：失去平衡翻滾著摔向地面，落地後倒地
+    monster.fallSpeed += 26 * dt;
+    monsterGroup.position.y -= monster.fallSpeed * dt;
+    targetRoll = 0.9;
+    targetPitch = 0.3;
+    if (monsterGroup.position.y <= 0) {
+      monsterGroup.position.y = 0;
+      monster.airborne = false;
+      monster.groundTime = 0;
+      particleSystem.spawnShockwave(monsterGroup.position, 14, 0xd8f0ea);
+      particleSystem.spawnHitSparks(tempVectors.hitCenter.set(monsterGroup.position.x, 0.8, monsterGroup.position.z), 18, true, 0xbfae8a);
+      triggerScreenShake(1.1, 0.5);
+      audio.playLeapImpact();
+      audio.playMonsterHurt();
+      monster.state = 'stagger';
+      monster.timer = 3.4;
+      hud.toast(`${species.name}墜落倒地，趁現在進攻！`, { icon: 'down', tone: 'good', duration: 2600 });
+    }
+
+  /* ---------- 岩鑽甲龍 ---------- */
+  } else if (monster.state === 'telegraph_drill') {
+    monster.timer -= dt;
+    faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 7, dt);
+    monsterGroup.position.addScaledVector(tempVectors.forward.set(Math.sin(monsterGroup.rotation.y), 0, Math.cos(monsterGroup.rotation.y)), -1.6 * dt);
+    targetPitch = 0.12;
+    setMonsterEmissive((Math.floor(monster.timer * 18) % 2 === 0) ? 0xff3b3b : 0x000000);
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'drill';
+      monster.timer = 0.5;
+      monster.hasDealtDamage = false;
+      monster.chargeDir.set(Math.sin(monsterGroup.rotation.y), 0, Math.cos(monsterGroup.rotation.y));
+      audio.playWingWhoosh(true);
+    }
+  } else if (monster.state === 'drill') {
+    monster.timer -= dt;
+    monsterGroup.position.addScaledVector(monster.chargeDir, 19 * speedMult * dt);
+    advanceMonsterSteps(dt * 5, true);
+    targetPitch = 0.1;
+    checkBodyContact(28, 3.2);
+    const hitBoundary = clampToArena(monsterGroup.position, ARENA.monsterRadius);
+    if (monster.timer <= 0 || hitBoundary) {
+      monster.state = 'cooldown';
+      monster.timer = monster.isEnraged ? 0.6 : 1.1;
+    }
+  } else if (monster.state === 'telegraph_roll') {
+    monster.timer -= dt;
+    if (dist > 0.2) monster.chargeDir.copy(toHunter).normalize();
+    faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 8, dt);
+    const curl = THREE.MathUtils.clamp(1 - monster.timer / (0.9 * monsterVariant.telegraph), 0, 1);
+    activeMonsterVisual.model.scale.set(1, 1 - curl * 0.12, 1 - curl * 0.22);
+    setMonsterEmissive((Math.floor(monster.timer * 18) % 2 === 0) ? 0xff3b3b : 0x000000);
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'roll';
+      monster.timer = 1.5;
+      monster.rollAngle = 0;
+      monster.hasDealtDamage = false;
+      audio.playWingWhoosh(true);
+    }
+  } else if (monster.state === 'roll') {
+    monster.timer -= dt;
+    // 稍微轉向追著獵人滾
+    if (dist > 0.2) {
+      const desired = tempVectors.toBoss.copy(toHunter).normalize();
+      monster.chargeDir.lerp(desired, Math.min(1, 0.9 * dt)).normalize();
+    }
+    monsterGroup.rotation.y = Math.atan2(monster.chargeDir.x, monster.chargeDir.z);
+    monsterGroup.position.addScaledVector(monster.chargeDir, 23 * speedMult * dt);
+    monster.rollAngle += 13 * dt;
+    rollMonsterModel(monster.rollAngle);
+    advanceMonsterSteps(dt * 4.5, true);
+    checkBodyContact(30, 3.4);
+    const hitBoundary = clampToArena(monsterGroup.position, ARENA.monsterRadius);
+    if (hitBoundary) {
+      triggerScreenShake(0.6, 0.3);
+      audio.playMonsterStep(true);
+    }
+    if (monster.timer <= 0 || hitBoundary) {
+      resetMonsterPose();
+      monster.state = 'cooldown';
+      monster.timer = (monster.isEnraged ? 0.8 : 1.4) + (hitBoundary ? 0.5 : 0);
+    }
+  } else if (monster.state === 'telegraph_rocks') {
+    monster.timer -= dt;
+    faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 6, dt);
+    targetPitch = -0.22;
+    setMonsterEmissive((Math.floor(monster.timer * 16) % 2 === 0) ? ERUPT_COLOR : 0x000000);
+    if (monster.timer <= 0) {
+      setMonsterEmissive(0x000000);
+      monster.state = 'rocks';
+      monster.timer = 0.75;
+      particleSystem.spawnShockwave(monsterGroup.position, 8, 0xc9a26a);
+      triggerScreenShake(0.5, 0.25);
+      audio.playMonsterStep(true);
+      launchRockLine();
+    }
+  } else if (monster.state === 'rocks') {
+    monster.timer -= dt;
+    targetPitch = 0.1;
+    if (monster.timer <= 0) {
+      monster.state = 'cooldown';
+      monster.timer = monster.isEnraged ? 0.7 : 1.2;
+    }
+  } else if (monster.state === 'dig') {
+    // 鑽入地底：身體往下沉，岩鑽高速旋轉
+    monster.timer -= dt;
+    const t = stateProgress(DIG_DURATION);
+    monsterGroup.position.y = -burrow.depth * t * t;
+    targetPitch = 0.35;
+    if (monster.timer <= 0) {
+      monster.state = 'underground';
+      monster.timer = 1.8 + Math.random() * 1.2;
+      monster.rumbleTimer = 0;
+    }
+  } else if (monster.state === 'underground') {
+    monster.timer -= dt;
+    monsterGroup.position.y = -burrow.depth;
+    if (dist > 1.5 * scale) {
+      moveMonsterToward(hunterGroup.position.x, hunterGroup.position.z, burrow.speed * speedMult, dt);
+      faceMonsterToward(hunterGroup.position.x, hunterGroup.position.z, 5, dt);
+    }
+    if (monster.timer <= 0 || (dist < 2.5 * scale && monster.timer < 1.2)) {
+      monster.state = 'telegraph_erupt';
+      monster.timer = 1.05 * monsterVariant.telegraph * (monster.isEnraged ? 0.8 : 1);
+      monster.attackTelegraph = monster.timer;
+      monster.attackTarget.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+      eruptMarker.visible = true;
+      setGroundMarkerOpacity(eruptMarker, 0);
+      audio.playTelegraph('erupt', monster.isEnraged);
+    }
+  } else if (monster.state === 'telegraph_erupt') {
+    monster.timer -= dt;
+    // 前 55% 追著獵人，之後鎖定破土的位置
+    if (monster.timer > monster.attackTelegraph * 0.45) {
+      monster.attackTarget.set(hunterGroup.position.x, 0, hunterGroup.position.z);
+      clampToArena(monster.attackTarget, ARENA.monsterRadius);
+    }
+    moveMonsterToward(monster.attackTarget.x, monster.attackTarget.z, burrow.speed * 1.4, dt);
+    const eruptRadius = ATTACK_RANGES.eruptRadius * scale;
+    eruptMarker.position.set(monster.attackTarget.x, GROUND_MARKER_Y, monster.attackTarget.z);
+    eruptMarker.scale.setScalar(eruptRadius * (0.96 + Math.sin(simElapsed * 20) * 0.04));
+    setGroundMarkerOpacity(eruptMarker, Math.min(0.9, eruptMarker.material.opacity + dt * 3));
+    if (monster.timer <= 0) {
+      monsterGroup.position.x = monster.attackTarget.x;
+      monsterGroup.position.z = monster.attackTarget.z;
+      eruptMarker.visible = false;
+      monster.state = 'erupt';
+      monster.timer = 0.55;
+      monster.hasDealtDamage = false;
+      audio.playErupt();
+      triggerScreenShake(1.0, 0.45);
+      particleSystem.spawnShockwave(monster.attackTarget, eruptRadius * 1.8, ERUPT_COLOR);
+      particleSystem.spawnHitSparks(tempVectors.hitCenter.set(monster.attackTarget.x, 0.6, monster.attackTarget.z), 26, true, 0x9a7a52);
+      const dx = hunterGroup.position.x - monster.attackTarget.x;
+      const dz = hunterGroup.position.z - monster.attackTarget.z;
+      if (Math.hypot(dx, dz) < eruptRadius) resolveMonsterAttack(34, monster, { reach: 4.2 });
+    }
+  } else if (monster.state === 'erupt') {
+    // 從地底竄出：先衝出地面再落回原地
+    monster.timer -= dt;
+    const t = stateProgress(0.55);
+    monsterGroup.position.y = THREE.MathUtils.lerp(-burrow.depth * 0.6, 0, Math.min(1, t * 1.6)) + Math.sin(Math.min(1, t) * Math.PI) * 1.6;
+    targetPitch = THREE.MathUtils.lerp(-0.7, 0, t);
+    monsterGroup.rotation.x = targetPitch;
+    if (monster.timer <= 0) {
+      monsterGroup.position.y = 0;
+      monster.state = 'cooldown';
+      monster.timer = monster.isEnraged ? 1.4 : 2.0;
+    }
+
   } else if (monster.state === 'cooldown') {
     monster.timer -= dt;
-    if (monster.timer <= 0) {
-      monster.state = 'chase';
-      monster.timer = 1.5;
+    if (monster.airborne) {
+      hoverAroundHunter(dt, speedMult, flight.hoverAltitude);
+      advanceWingbeats(dt, 1.6);
     }
+    if (monster.timer <= 0) resumeMonster(1.5);
   } else if (monster.state === 'stagger') {
     monster.timer -= dt;
     targetRoll = Math.PI / 4.5;
@@ -2761,19 +4010,60 @@ function updateMonster(dt) {
   }
 
   monsterGroup.rotation.z = THREE.MathUtils.lerp(monsterGroup.rotation.z, targetRoll, Math.min(1, 8 * dt));
-  if (monster.state !== 'roar' && monster.state !== 'leap') {
+  if (monster.state !== 'roar' && monster.state !== 'leap' && monster.state !== 'erupt') {
     monsterGroup.rotation.x = THREE.MathUtils.lerp(monsterGroup.rotation.x, targetPitch, Math.min(1, 8 * dt));
   }
 
   if (monster.hitFlashTimer > 0) {
     monster.hitFlashTimer = Math.max(0, monster.hitFlashTimer - dt);
     setMonsterEmissive(0xffffff);
-  } else if (!TELEGRAPH_STATES.has(monster.state)) {
+  } else if (!isTelegraphState(monster.state)) {
     setMonsterEmissive(monster.isEnraged ? 0x3a002d : 0x000000);
   }
 
   // 獵場邊界
   if (!isMonsterAirborne()) clampToArena(monsterGroup.position, ARENA.monsterRadius);
+}
+
+/** 岩鑽甲龍滾動：以身體中段為軸心前滾，而不是繞著腳底轉。 */
+const MONSTER_ROLL_PIVOT = 2.1;
+function rollMonsterModel(angle) {
+  const model = activeMonsterVisual.model;
+  model.rotation.x = angle;
+  model.position.y = MONSTER_ROLL_PIVOT * (1 - Math.cos(angle));
+  model.position.z = -MONSTER_ROLL_PIVOT * Math.sin(angle);
+}
+
+/** 潛地時的土丘、揚塵與地鳴；模型沉到地底後隱藏。 */
+function updateBurrowVisuals(dt) {
+  if (!species.burrow) {
+    burrowMound.visible = false;
+    return;
+  }
+  const below = monsterGroup.position.y;
+  activeMonsterVisual.model.visible = below > -4.4;
+  const showMound = phase === 'hunting' && (monster.state === 'underground' || monster.state === 'telegraph_erupt'
+    || (monster.state === 'dig' && below < -1.5));
+  burrowMound.visible = showMound;
+  if (!showMound) return;
+  const scale = monsterVariant.scale;
+  const swell = monster.state === 'telegraph_erupt' ? 1 + Math.min(1, 1 - monster.timer / monster.attackTelegraph) * 0.5 : 1;
+  burrowMound.position.set(monsterGroup.position.x, -0.15, monsterGroup.position.z);
+  burrowMound.rotation.y = monsterGroup.rotation.y;
+  burrowMound.scale.set(2.3 * scale * swell, (0.75 + Math.sin(simElapsed * 13) * 0.08) * scale * swell, 3.0 * scale * swell);
+  monster.rumbleTimer -= dt;
+  if (monster.rumbleTimer <= 0) {
+    monster.rumbleTimer = 0.75;
+    audio.playBurrowRumble(monster.state === 'telegraph_erupt');
+  }
+  if (Math.random() < dt * 9) {
+    tempVectors.hitCenter.set(
+      burrowMound.position.x + (Math.random() - 0.5) * 3 * scale,
+      0.3,
+      burrowMound.position.z + (Math.random() - 0.5) * 3 * scale
+    );
+    particleSystem.spawnHitSparks(tempVectors.hitCenter, 3, false, 0x8a6a45);
+  }
 }
 
 function triggerMonsterRoar() {
@@ -2787,7 +4077,7 @@ function triggerMonsterRoar() {
   audio.playEnragePulse();
   triggerScreenShake(0.8, 1.2);
   particleSystem.spawnShockwave(monsterGroup.position, 28, 0xff7675);
-  hud.toast(`${GAME.monsterName}發出咆哮，陷入狂暴`, { icon: 'rage', tone: 'danger', duration: 3600 });
+  hud.toast(`${species.name}發出咆哮，陷入狂暴`, { icon: 'rage', tone: 'danger', duration: 3600 });
 
   // 若獵人距離近且未處於無敵翻滾，則被咆哮震懾掩耳
   const dist = hunterGroup.position.distanceTo(monsterGroup.position);
@@ -2825,8 +4115,13 @@ function damagePlayer(amount) {
   player.heavyVariant = null;
   comboHistory.length = 0;
   bufferedActions.length = 0;
+  breakChain();
   if (hunterVisual) hunterVisual.rotation.y = 0;
   setWeaponEmissive(0x000000);
+  // 在空中被打中：失去空中動作，往下掉
+  if (hunterGroup.position.y > 0) player.vy = Math.min(player.vy, 2);
+  player.flipTimer = 0;
+  player.airVelocity.set(0, 0, 0);
 
   if (player.hp <= 0) {
     player.state = 'down';
@@ -2845,6 +4140,14 @@ function damagePlayer(amount) {
 /* ==============================================================
    10. 相機系統 (Third-Person Chase / Target Lock-on / Free Look)
    ============================================================== */
+/** 鏡頭與準星對準的魔物位置：潛在地底時改看地面的土丘。 */
+const monsterAnchorPoint = new THREE.Vector3();
+function monsterAnchor() {
+  monsterAnchorPoint.copy(monsterGroup.position);
+  monsterAnchorPoint.y = Math.max(0, monsterAnchorPoint.y);
+  return monsterAnchorPoint;
+}
+
 function updateCamera(dt) {
   skyDome.position.copy(camera.position);
 
@@ -2881,9 +4184,10 @@ function updateCamera(dt) {
   const camY = Math.sin(cameraPitch) * camDist + 3.2;
   const horizDist = Math.cos(cameraPitch) * camDist;
 
+  cameraBaseY = THREE.MathUtils.lerp(cameraBaseY, hunterGroup.position.y * 0.55, 1 - Math.exp(-5 * dt));
   const targetCamPos = tempVectors.targetCamera.set(
     hunterGroup.position.x + Math.sin(cameraYaw) * horizDist,
-    hunterGroup.position.y + camY,
+    cameraBaseY + camY,
     hunterGroup.position.z + Math.cos(cameraYaw) * horizDist
   );
 
@@ -2912,11 +4216,11 @@ function updateCamera(dt) {
   camera.position.lerp(targetCamPos, 1 - Math.pow(1 - follow, dt * 60));
 
   const lookTarget = tempVectors.lookTarget.copy(hunterGroup.position);
-  lookTarget.y += 2.0;
+  lookTarget.y = cameraBaseY + hunterGroup.position.y * 0.3 + 2.0;
   if (isLockOn) {
-    lookTarget.lerp(monsterGroup.position, 0.35);
+    lookTarget.lerp(monsterAnchor(), 0.35);
   } else if (isFinishing && finishOutcome && finishOutcome.victory) {
-    lookTarget.lerp(monsterGroup.position, 0.6);
+    lookTarget.lerp(monsterAnchor(), 0.6);
   }
   camera.lookAt(lookTarget);
   world.updateOccluders(dt, true, hunterGroup.position);
@@ -2948,7 +4252,7 @@ function updateHuntAudio(dt) {
   // 配樂強度：1 警戒、2 交戰、3 狂暴；往下降要先維持幾秒，避免來回切換
   let wanted = 1;
   if (monster.isEnraged) wanted = 3;
-  else if (distance < 24 || TELEGRAPH_STATES.has(monster.state) || player.state === 'technique') wanted = 2;
+  else if (distance < 24 || isTelegraphState(monster.state) || player.state === 'technique') wanted = 2;
   if (wanted >= musicIntensity) {
     musicIntensity = wanted;
     calmMusicTimer = 0;
@@ -3006,6 +4310,7 @@ const hudState = {
   pointer: { active: false, x: 0, y: 0, angle: 0 },
   threat: { active: false, x: 0, y: 0, kind: 'spin' },
   secret: { name: '', sequence: [], progress: 0, cooldown: 0, ready: true },
+  chain: { count: 0, ratio: 0 },
   radar: {
     cameraYaw: 0,
     time: 0,
@@ -3019,7 +4324,15 @@ const THREAT_KINDS = Object.freeze({
   telegraph_charge: 'charge',
   telegraph_spin: 'spin',
   telegraph_leap: 'leap',
-  telegraph_volley: 'volley'
+  telegraph_volley: 'volley',
+  telegraph_bite: 'charge',
+  telegraph_dive: 'dive',
+  telegraph_gust: 'gust',
+  telegraph_orb: 'orb',
+  telegraph_drill: 'drill',
+  telegraph_roll: 'roll',
+  telegraph_rocks: 'rocks',
+  telegraph_erupt: 'erupt'
 });
 
 function renderHud() {
@@ -3064,9 +4377,12 @@ function renderHud() {
   state.headBroken = monster.isHeadBroken;
   state.tailBroken = monster.isTailBroken;
   state.remainingSeconds = remainingQuestSeconds();
+  state.chain.count = chain.count;
+  state.chain.ratio = chain.timer / CHAIN_TIMEOUT;
 
-  // 鎖定準星：貼在魔物身體中段
-  const monsterVisible = projectToScreen(monsterGroup.position, 2.8, state.lock);
+  // 鎖定準星：貼在魔物身體中段（潛地時對準土丘）
+  const underground = isMonsterUnderground();
+  const monsterVisible = projectToScreen(monsterAnchor(), underground ? 0.6 : 2.8 * monsterVariant.scale, state.lock);
   const onScreen = monsterVisible
     && state.lock.x > 40 && state.lock.x < window.innerWidth - 40
     && state.lock.y > 40 && state.lock.y < window.innerHeight - 40;
@@ -3085,8 +4401,9 @@ function renderHud() {
   const threatKind = THREAT_KINDS[monster.state];
   state.threat.active = false;
   if (hunting && threatKind) {
-    const head = headGroup.getWorldPosition(tempVectors.headWorld);
-    state.threat.active = projectToScreen(head, 3.4, state.threat);
+    // 破土預警標在破土位置，其他招式標在魔物頭頂
+    const anchor = monster.state === 'telegraph_erupt' ? monster.attackTarget : headGroup.getWorldPosition(tempVectors.headWorld);
+    state.threat.active = projectToScreen(anchor, monster.state === 'telegraph_erupt' ? 1.6 : 3.4, state.threat);
     state.threat.kind = threatKind;
   }
 

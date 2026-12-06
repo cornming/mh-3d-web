@@ -1,4 +1,5 @@
-import { ARENA, ASSET_METADATA, GAME, assetUrl } from './constants.mjs';
+import { ARENA, ASSET_METADATA, assetUrl } from './constants.mjs';
+import { SPECIES } from './monster-species.mjs';
 import { batchMeshes } from './mesh-batching.mjs';
 import { STATIC_BATCH, disposeObject3D, occluderKeyOf } from './scene.mjs';
 
@@ -187,6 +188,10 @@ export function createProceduralHunter(THREE, hunterGroup) {
   };
 }
 
+/**
+ * 魔物的簡易備援模型：GLB 尚未載入或載入失敗時使用（所有魔物種類共用）。
+ * 回傳的 root 會一直留在 monsterGroup 裡，由 main.mjs 依目前的魔物決定顯示與否。
+ */
 export function createProceduralMonster(THREE, monsterGroup, monsterMaterials) {
   const root = new THREE.Group();
   root.name = 'proceduralMonster';
@@ -233,32 +238,20 @@ export function createProceduralMonster(THREE, monsterGroup, monsterMaterials) {
   tailGroup.add(tailMesh);
   root.add(tailGroup);
 
-  // 怒氣眼睛紅光（會在 monster.glb 載入後改掛到正式頭部節點，不會隨簡易模型一起被釋放）
-  const eyeLightL = new THREE.PointLight(0xff0000, 0, 6);
-  eyeLightL.position.set(0.9, 0.4, 1.6);
-  const eyeLightR = eyeLightL.clone();
-  eyeLightR.position.x = -0.9;
-  headGroup.add(eyeLightL, eyeLightR);
-
   return {
-    headGroup,
-    hornLeft,
-    hornRight,
-    tailGroup,
-    eyeLightL,
-    eyeLightR,
-    dispose(targetHead = null) {
-      if (targetHead) {
-        targetHead.add(eyeLightL, eyeLightR);
-      } else {
-        eyeLightL.position.set(0.9, 3.4, 5.9);
-        eyeLightR.position.set(-0.9, 3.4, 5.9);
-        monsterGroup.add(eyeLightL, eyeLightR);
-      }
-      monsterMaterials.delete(skinMat);
-      monsterGroup.remove(root);
-      disposeObject3D(root);
-    }
+    model: root,
+    mixer: null,
+    body: null,
+    head: headGroup,
+    tail: tailGroup,
+    wings: [],
+    eyes: [],
+    headBreak: [hornLeft, hornRight],
+    tailEnd: [],
+    drill: null,
+    claws: [],
+    materials: monsterMaterials,
+    isFallback: true
   };
 }
 
@@ -303,7 +296,7 @@ export function loadVisualAssets({
   world,
   hunterGroup,
   monsterGroup,
-  monsterMaterials,
+  materialSetFor,
   onProgress,
   onHunterLoaded,
   onMonsterLoaded,
@@ -313,7 +306,7 @@ export function loadVisualAssets({
 }) {
   const catalog = {
     hunter: { ...ASSET_METADATA.hunter, progress: 0 },
-    monster: { ...ASSET_METADATA.monster, progress: 0 },
+    ...Object.fromEntries(SPECIES.map((species) => [species.asset, { ...ASSET_METADATA[species.asset], progress: 0 }])),
     hunting_ground: { ...ASSET_METADATA.hunting_ground, progress: 0 }
   };
   let pending = assetLoader ? Object.keys(catalog).length : 0;
@@ -386,50 +379,56 @@ export function loadVisualAssets({
     markLoaded('hunter');
   });
 
-  assetLoader.load(assetUrl('monster'), (gltf) => {
-    const model = gltf.scene;
-    model.name = 'monsterVisual';
-    const { pinned, pick, pickSides } = createRigPicker(model);
-    const head = pick('head');
-    const tail = pick('tail');
-    const hornL = pick('horn_l');
-    const hornR = pick('horn_r');
-    const body = pick('body');
-    const wings = pickSides('wing');
-    const eyes = pickSides('eye');
-    // 斷尾時會被切離的尾段：第三節之後的尾節、尾鰭與尾刺
-    const tailEndPieces = [
-      'tail_segment_2', 'tail_segment_3', 'tail_segment_4',
-      'tail_fin_2_l', 'tail_fin_2_r', 'tail_fin_3_l', 'tail_fin_3_r', 'tail_spike'
-    ].map((name) => pick(name)).filter(Boolean);
+  // 三種魔物的模型都在載入時準備好，任務看板切換目標時不必再等待下載
+  SPECIES.forEach((species) => {
+    assetLoader.load(assetUrl(species.asset), (gltf) => {
+      const model = gltf.scene;
+      model.name = `monsterVisual_${species.id}`;
+      const { pinned, pick, pickSides } = createRigPicker(model);
+      const head = pick('head');
+      const tail = pick('tail');
+      const body = pick('body');
+      const wings = pickSides('wing');
+      const eyes = pickSides('eye');
+      const drill = pick('drill');
+      const claws = pickSides('claw');
+      // 頭部破壞時隱藏的節點，以及斷尾時被切離的尾段
+      const headBreak = species.rig.headBreak.map((name) => pick(name)).filter(Boolean);
+      const tailEnd = species.rig.tailEnd.map((name) => pick(name)).filter(Boolean);
+      const materials = materialSetFor(species.id);
 
-    mergeRigidParts(THREE, model, pinned, gltf.animations);
-    prepareLoadedModel(THREE, model, { monsterMaterials });
+      mergeRigidParts(THREE, model, pinned, gltf.animations);
+      prepareLoadedModel(THREE, model, { monsterMaterials: materials });
 
-    let mixer = null;
-    if (gltf.animations && gltf.animations.length > 0) {
-      mixer = new THREE.AnimationMixer(model);
-      gltf.animations.forEach((clip) => {
-        mixer.clipAction(clip).setLoop(THREE.LoopRepeat, Infinity).play();
+      let mixer = null;
+      if (gltf.animations && gltf.animations.length > 0) {
+        mixer = new THREE.AnimationMixer(model);
+        gltf.animations.forEach((clip) => {
+          mixer.clipAction(clip).setLoop(THREE.LoopRepeat, Infinity).play();
+        });
+      }
+      model.visible = false;
+      monsterGroup.add(model);
+      onMonsterLoaded(species.id, {
+        model,
+        mixer,
+        body,
+        head,
+        tail,
+        wings,
+        eyes,
+        headBreak,
+        tailEnd,
+        drill,
+        claws,
+        materials,
+        isFallback: false
       });
-    }
-    monsterGroup.add(model);
-    onMonsterLoaded({
-      model,
-      mixer,
-      body,
-      head,
-      tail,
-      hornL,
-      hornR,
-      wings,
-      eyes,
-      tailEndPieces
+      markLoaded(species.asset);
+    }, reportProgress(species.asset), (error) => {
+      onAssetError?.(`${species.name}模型載入失敗，改用簡易模型：${error && error.message ? error.message : String(error)}`, error);
+      markLoaded(species.asset);
     });
-    markLoaded('monster');
-  }, reportProgress('monster'), (error) => {
-    onAssetError?.(`${GAME.monsterName}模型載入失敗，改用簡易模型：${error && error.message ? error.message : String(error)}`, error);
-    markLoaded('monster');
   });
 
   assetLoader.load(assetUrl('hunting_ground'), (gltf) => {

@@ -19,8 +19,18 @@ const LOADING_TIPS = [
   '每次接任務，秘傳奧義的招式與輸入順序都會改變，出發前先記下來。',
   '在魔物攻擊命中的瞬間翻滾，就是精準迴避；之後接重斬或斬擊能發動反擊連技。',
   '飛撲前地面會亮出橘色落點，背棘齊射則會在著地處亮出紫色圓圈。',
-  '看不順眼這次的天候或個體？在任務看板按「重新抽選」就能換一組。'
+  '看不順眼這次的天候或個體？在任務看板按「重新抽選」就能換一組。',
+  '按 L 跳躍，在空中再按一次可以二段跳；起跳的瞬間有短暫無敵，也能拿來躲貼地的攻擊。',
+  '空中按 J 是三段空中斬，按 K 則是砸向地面的下落斬，落地時會震出一圈衝擊。',
+  '嵐翼龍飛在空中時，地面的斬擊碰不到牠；跳起來空中斬，累積傷害就能把牠打落地面。',
+  '嵐翼龍俯衝前會在地面亮出落點，拍出風壓時則會亮出青色的圓圈，貼地的風壓可以跳過去。',
+  '岩鑽甲龍潛入地底後會追著獵人移動，破土前腳下會亮出琥珀色的圈，看到就快離開。',
+  '對著岩鑽甲龍潛行時隆起的土丘施放下落斬，就能把牠震出地面、陷入倒地。',
+  '連續命中而不被擊中會累積連擊數；被打中或停手太久，連擊就會中斷。',
+  '任務看板可以選擇討伐目標：陸行的棘冠甲獸、在空中盤旋的嵐翼龍，或鑽入地底的岩鑽甲龍。'
 ];
+
+const SPECIES_ICONS = { ground: '#i-claw', flying: '#i-wing', burrow: '#i-burrow' };
 
 const WEAPON_LABELS = { greatsword: '大劍', dualblades: '雙劍' };
 
@@ -55,7 +65,11 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
     pauseCharm: $('pause-charm'),
     pauseSecret: $('pause-secret'),
     pauseSecretKeys: $('pause-secret-keys'),
+    questTitle: $('quest-title'),
     questTarget: $('quest-target'),
+    questNote: $('quest-note'),
+    questSpecies: $('quest-species'),
+    pauseQuest: $('pause-quest'),
     intelWeather: $('intel-weather'),
     intelWeatherNote: $('intel-weather-note'),
     intelMonster: $('intel-monster'),
@@ -259,6 +273,12 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
       setWeaponChoice(weaponCard.dataset.weaponChoice);
       return;
     }
+    const speciesCard = event.target.closest?.('[data-species-choice]');
+    if (speciesCard) {
+      audio.playUiMove();
+      setSpeciesChoice(speciesCard.dataset.speciesChoice);
+      return;
+    }
     const charmCard = event.target.closest?.('[data-charm-choice]');
     if (charmCard) {
       audio.playCharmSelect();
@@ -274,7 +294,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
 
   // 滑鼠移入與鍵盤移動焦點時給同一個輕微的提示音
   document.addEventListener('pointerover', (event) => {
-    const item = event.target.closest?.('.menu__item, .btn, .loadout__card, .charm, .dice');
+    const item = event.target.closest?.('.menu__item, .btn, .loadout__card, .charm, .dice, .species__card');
     if (!item || item.disabled || item.contains(event.relatedTarget)) return;
     if (event.pointerType === 'mouse') audio.playUiMove();
   });
@@ -315,6 +335,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
         const target = radios[(idx + step + radios.length) % radios.length];
         if (target.dataset.weaponChoice) setWeaponChoice(target.dataset.weaponChoice);
         else if (target.dataset.charmChoice) setCharmChoice(target.dataset.charmChoice);
+        else if (target.dataset.speciesChoice) setSpeciesChoice(target.dataset.speciesChoice);
         else if (target.dataset.settingOption) updateSetting(target.dataset.settingOption, target.dataset.value);
         target.focus({ preventScroll: false });
         audio.playUiMove();
@@ -399,9 +420,59 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
     return card;
   }
 
-  /** 顯示這次抽到的天候、個體、秘傳奧義與三個護石。 */
-  function setQuestIntel({ weather, monster, secret, charms, charm }) {
-    el.questTarget.textContent = monster.id === 'standard' ? '討伐　棘冠甲獸' : `討伐　棘冠甲獸（${monster.label}）`;
+  // ---------- 任務看板：討伐目標 ----------
+
+  function createSpeciesCard(entry) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'species__card';
+    card.setAttribute('role', 'radio');
+    card.dataset.speciesChoice = entry.id;
+    card.dataset.kind = entry.kind;
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('class', 'icon species__icon');
+    icon.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', SPECIES_ICONS[entry.kind] || SPECIES_ICONS.ground);
+    icon.appendChild(use);
+    const name = document.createElement('strong');
+    name.textContent = entry.name;
+    const kind = document.createElement('span');
+    kind.className = 'species__kind';
+    kind.textContent = entry.kindLabel;
+    card.append(icon, name, kind);
+    return card;
+  }
+
+  /** 點選討伐目標卡片：交給 main.mjs 換魔物，再由 setQuestIntel 更新整張看板。 */
+  function setSpeciesChoice(id) {
+    const card = el.questSpecies.querySelector(`[data-species-choice="${id}"]`);
+    if (!card || card.getAttribute('aria-checked') === 'true') return;
+    onCommand('species', { species: id });
+  }
+
+  function syncSpeciesCards(speciesList, selected) {
+    const existing = Array.from(el.questSpecies.querySelectorAll('[data-species-choice]'));
+    if (existing.length !== speciesList.length) {
+      existing.forEach((card) => card.remove());
+      speciesList.forEach((entry) => el.questSpecies.appendChild(createSpeciesCard(entry)));
+    }
+    el.questSpecies.querySelectorAll('[data-species-choice]').forEach((card) => {
+      const checked = card.dataset.speciesChoice === selected;
+      card.setAttribute('aria-checked', String(checked));
+      card.tabIndex = checked ? 0 : -1;
+    });
+  }
+
+  /** 顯示這次的討伐目標，以及抽到的天候、個體、秘傳奧義與三個護石。 */
+  function setQuestIntel({ species, speciesList = [], bestTimeSeconds = null, weather, monster, secret, charms, charm }) {
+    if (species) {
+      syncSpeciesCards(speciesList, species.id);
+      el.questTitle.textContent = species.questName;
+      el.questNote.textContent = species.summary;
+      const best = bestTimeSeconds !== null ? `｜最快 ${formatQuestClock(bestTimeSeconds)}` : '';
+      el.questTarget.textContent = `討伐　${species.name}${monster.id === 'standard' ? '' : `（${monster.label}）`}${best}`;
+    }
     el.intelWeather.textContent = weather.label;
     el.intelWeatherNote.textContent = weather.description;
     el.intelMonster.textContent = monster.label;
@@ -491,6 +562,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
     el.pauseWeapon.textContent = WEAPON_LABELS[weaponMode] || WEAPON_LABELS.greatsword;
     el.pauseLoad.disabled = !hasSave;
     if (intel) {
+      if (intel.species) el.pauseQuest.textContent = intel.species.questName;
       el.pauseMonster.textContent = intel.monster.label;
       el.pauseWeather.textContent = intel.weather.label;
       el.pauseCharm.textContent = intel.equippedCharm ? intel.equippedCharm.name : '未攜帶';

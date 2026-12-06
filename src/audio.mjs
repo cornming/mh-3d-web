@@ -461,6 +461,43 @@ export class ProceduralAudio {
     const airLength = heavy ? 0.22 : 0.12;
     this.noise({ filter: 'bandpass', frequency: heavy ? 900 : 1400, sweepTo: 260, q: 0.7, duration: airLength, volume: heavy ? 0.22 : 0.12, attack: 0.002 });
   }
+  /** 跳躍：衣擺破風聲；二段跳更高、更亮。 */
+  playJump(double = false) {
+    if (!this.ctx) return;
+    this.noise({
+      filter: 'bandpass', frequency: double ? 900 : 600, sweepTo: double ? 2800 : 1700, q: 0.9,
+      duration: double ? 0.26 : 0.16, volume: double ? 0.13 : 0.08, attack: 0.01
+    });
+    this.tone({ type: 'sine', frequency: double ? 520 : 330, glideTo: double ? 1180 : 640, duration: 0.15, volume: double ? 0.06 : 0.04 });
+  }
+  playLand(heavy = false) {
+    if (!this.ctx) return;
+    this.noise({ filter: 'lowpass', frequency: heavy ? 260 : 360, duration: heavy ? 0.16 : 0.08, volume: heavy ? 0.16 : 0.07, attack: 0.001 });
+  }
+  /** 下落斬：從空中急墜的破風聲。 */
+  playPlunge() {
+    if (!this.ctx) return;
+    this.noise({ filter: 'bandpass', frequency: 2400, sweepTo: 480, q: 0.8, duration: 0.32, volume: 0.15, attack: 0.01 });
+    this.tone({ type: 'triangle', frequency: 900, glideTo: 220, duration: 0.3, volume: 0.05 });
+  }
+  /** 下落斬著地：地面震波＋刀身撞擊的金屬聲。 */
+  playPlungeImpact() {
+    if (!this.ctx) return;
+    this.tone({ type: 'sine', frequency: 120, glideTo: 30, duration: 0.55, volume: 0.5, attack: 0.002 });
+    this.noise({ filter: 'lowpass', frequency: 760, sweepTo: 140, duration: 0.45, volume: 0.42, attack: 0.002 });
+    this.noise({ filter: 'highpass', frequency: 1800, duration: 0.1, volume: 0.14, attack: 0.001 });
+    this.tone({ type: 'triangle', frequency: 1400, glideTo: 300, duration: 0.2, volume: 0.07, attack: 0.001 });
+  }
+  /** 連擊數每 10 下：依段位升高音高的短琶音。 */
+  playChainMilestone(tier = 1) {
+    const base = [587, 659, 784, 880][Math.max(0, Math.min(3, tier))];
+    this.playTones([
+      [base, 0, 0.12, 0.06, 'triangle'],
+      [base * 1.26, 0.06, 0.12, 0.06, 'triangle'],
+      [base * 1.5, 0.12, 0.3, 0.07, 'triangle'],
+      [base * 2, 0.13, 0.34, 0.03, 'sine']
+    ]);
+  }
   playHit(heavy = false) {
     if (!this.ctx) return;
     // 打擊衝擊雜音＋低頻重音＋金屬回響
@@ -600,7 +637,17 @@ export class ProceduralAudio {
       charge: [92, 180, 0.5, 'sine'],
       spin: [180, 520, 0.34, 'triangle'],
       leap: [70, 240, 0.6, 'sawtooth'],
-      volley: [400, 900, 0.5, 'square']
+      volley: [400, 900, 0.5, 'square'],
+      bite: [150, 420, 0.35, 'sawtooth'],
+      takeoff: [120, 260, 0.5, 'triangle'],
+      dive: [320, 1400, 0.7, 'sawtooth'],
+      gust: [120, 300, 0.6, 'triangle'],
+      orb: [500, 1200, 0.5, 'sine'],
+      drill: [220, 1500, 0.6, 'square'],
+      roll: [90, 200, 0.6, 'sawtooth'],
+      rocks: [60, 150, 0.55, 'sawtooth'],
+      burrow: [70, 110, 0.6, 'sawtooth'],
+      erupt: [50, 130, 0.8, 'sawtooth']
     };
     const [from, to, length, type] = pitches[kind] || pitches.charge;
     const osc = this.ctx.createOscillator();
@@ -686,6 +733,69 @@ export class ProceduralAudio {
       this.noise({ filter: 'bandpass', frequency: 1400, sweepTo: 3200, q: 2, start, duration: 0.08, volume: 0.08, dest });
       this.tone({ type: 'sine', frequency: 2000 - index * 90, glideTo: 700, start, duration: 0.32, volume: 0.03, dest });
     }
+  }
+  /* ---------- 嵐翼龍 ---------- */
+
+  /** 振翅：低沉的鼓風聲。 */
+  playWingFlap(strong = false) {
+    if (!this.ctx) return;
+    const dest = this.monsterOutput();
+    this.noise({ filter: 'bandpass', frequency: 170, sweepTo: 560, q: 0.6, duration: 0.28, volume: strong ? 0.2 : 0.1, attack: 0.06, dest });
+    this.tone({ type: 'sine', frequency: 72, glideTo: 44, duration: 0.22, volume: strong ? 0.12 : 0.06, dest });
+  }
+  /** 俯衝：尖銳的嘯聲加上破風。 */
+  playDiveScreech() {
+    if (!this.ctx) return;
+    const dest = this.monsterOutput();
+    this.tone({ type: 'sawtooth', frequency: 880, glideTo: 1700, duration: 0.25, volume: 0.06, attack: 0.02, dest });
+    this.tone({ type: 'sawtooth', frequency: 1700, glideTo: 520, start: 0.22, duration: 0.45, volume: 0.05, dest });
+    this.noise({ filter: 'bandpass', frequency: 600, sweepTo: 2600, q: 0.7, duration: 0.6, volume: 0.22, attack: 0.08, dest });
+  }
+  /** 風壓：一陣貼地橫掃的強風。 */
+  playGust() {
+    if (!this.ctx) return;
+    const dest = this.monsterOutput();
+    this.noise({ filter: 'bandpass', frequency: 380, sweepTo: 1500, q: 0.5, duration: 0.75, volume: 0.32, attack: 0.05, dest });
+    this.noise({ filter: 'lowpass', frequency: 320, duration: 0.55, volume: 0.2, attack: 0.02, dest });
+  }
+  /** 吐出風彈。 */
+  playWindOrb() {
+    if (!this.ctx) return;
+    const dest = this.monsterOutput();
+    this.tone({ type: 'sine', frequency: 260, glideTo: 760, duration: 0.24, volume: 0.09, dest });
+    this.noise({ filter: 'bandpass', frequency: 1200, sweepTo: 2600, q: 3, duration: 0.2, volume: 0.06, dest });
+  }
+  playOrbImpact() {
+    if (!this.ctx) return;
+    this.noise({ filter: 'bandpass', frequency: 700, q: 0.8, duration: 0.26, volume: 0.15, attack: 0.002 });
+    this.tone({ type: 'sine', frequency: 210, glideTo: 80, duration: 0.2, volume: 0.09 });
+  }
+
+  /* ---------- 岩鑽甲龍 ---------- */
+
+  /** 在地底鑽行的低頻地鳴。 */
+  playBurrowRumble(strong = false) {
+    if (!this.ctx) return;
+    const dest = this.monsterOutput();
+    this.tone({ type: 'sine', frequency: 50, glideTo: 36, duration: 0.7, volume: strong ? 0.3 : 0.18, attack: 0.08, dest });
+    this.noise({ filter: 'lowpass', frequency: 190, duration: 0.7, volume: strong ? 0.22 : 0.13, attack: 0.1, dest });
+  }
+  /** 破土而出：爆裂與碎石。 */
+  playErupt() {
+    if (!this.ctx) return;
+    const dest = this.monsterOutput();
+    this.tone({ type: 'sine', frequency: 84, glideTo: 26, duration: 1.0, volume: 0.55, attack: 0.002, dest });
+    this.noise({ filter: 'lowpass', frequency: 900, sweepTo: 150, duration: 0.8, volume: 0.45, attack: 0.002, dest });
+    for (let index = 0; index < 6; index++) {
+      this.noise({ filter: 'highpass', frequency: 1600 + index * 200, start: 0.05 + index * 0.06, duration: 0.04, volume: 0.07, dest });
+    }
+  }
+  /** 地面竄出岩刺。 */
+  playRockSpike() {
+    if (!this.ctx) return;
+    const dest = this.monsterOutput();
+    this.noise({ filter: 'bandpass', frequency: 520, q: 1.2, duration: 0.14, volume: 0.13, attack: 0.002, dest });
+    this.tone({ type: 'triangle', frequency: 170, glideTo: 70, duration: 0.12, volume: 0.1, dest });
   }
   playSpikeImpact() {
     this.noise({ filter: 'bandpass', frequency: 900, q: 1.4, duration: 0.09, volume: 0.12, attack: 0.001 });
