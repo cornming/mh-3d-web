@@ -1,4 +1,5 @@
 import { formatQuestClock } from '../game-rules.mjs';
+import { buildSequenceChips } from './sequence-chips.mjs';
 
 /* ==============================================================
    狩獵中 HUD：只負責把遊戲狀態畫到 DOM 上，不持有任何遊戲規則。
@@ -24,7 +25,6 @@ const TOAST_ICONS = {
   warning: '#i-warning'
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
-
 /** 小地圖上的固定地標，座標與 tools/generate_assets.py 的獵場配置一致（已含 z+5 的場景位移）。 */
 function buildLandmarks() {
   const tau = Math.PI * 2;
@@ -116,6 +116,12 @@ export function createHud({ arena }) {
     reticle: $('lockon-reticle'),
     pointer: $('target-pointer'),
     threat: $('threat-marker'),
+    secret: $('secret-panel'),
+    secretName: $('secret-name'),
+    secretKeys: $('secret-keys'),
+    technique: $('technique-banner'),
+    techniqueTag: $('technique-tag'),
+    techniqueName: $('technique-name'),
     damageLayer: $('damage-layer'),
     impactFlash: $('impact-flash'),
     damageVignette: $('damage-vignette'),
@@ -142,6 +148,7 @@ export function createHud({ arena }) {
 
   let showDamageNumbers = true;
   let calloutTimer = 0;
+  let techniqueTimer = 0;
   let minimapTick = 0;
   const transientTimers = new Set();
   const trackTimer = (callback, ms) => {
@@ -175,6 +182,7 @@ export function createHud({ arena }) {
     setVar(el.hpGhost, 'hpGhost', '--value', hpKey);
     setData(el.hpGauge, 'hpState', 'state', hpRatio <= 0.3 ? 'danger' : (hpRatio <= 0.55 ? 'caution' : 'normal'));
     const hpDisplay = String(Math.ceil(state.hp));
+    if (changed('hpMax', state.maxHp)) el.hpGauge.setAttribute('aria-valuemax', String(state.maxHp));
     if (changed('hpText', hpDisplay)) {
       el.hpText.textContent = hpDisplay;
       el.hpGauge.setAttribute('aria-valuenow', hpDisplay);
@@ -232,10 +240,30 @@ export function createHud({ arena }) {
     }
     setData(el.combo, 'comboStep', 'step', String(state.comboStep));
 
+    // --- 秘傳奧義：輸入順序、目前進度與冷卻 ---
+    const secret = state.secret;
+    if (secret && el.secret) {
+      const sequenceKey = secret.sequence.join('');
+      if (changed('secretSequence', `${sequenceKey}:${secret.name}`)) {
+        const description = buildSequenceChips(el.secretKeys, secret.sequence);
+        el.secret.setAttribute('aria-label', `秘傳奧義：${secret.name}，輸入 ${description}`);
+        cache.delete('secretProgress');
+      }
+      setText(el.secretName, 'secretName', secret.name);
+      setData(el.secret, 'secretReady', 'ready', String(secret.ready));
+      setVar(el.secret, 'secretCooldown', '--cooldown', secret.cooldown.toFixed(3));
+      if (changed('secretProgress', secret.progress)) {
+        Array.from(el.secretKeys.children).forEach((chip, index) => {
+          chip.classList.toggle('is-done', index < secret.progress);
+        });
+      }
+    }
+
     // --- 狩獵目標 ---
     const bossRatio = ratio(state.bossHp, state.bossMaxHp).toFixed(3);
     setVar(el.bossFill, 'boss', '--value', bossRatio);
     setVar(el.bossGhost, 'bossGhost', '--value', bossRatio);
+    if (changed('bossMax', state.bossMaxHp)) el.bossGauge.setAttribute('aria-valuemax', String(state.bossMaxHp));
     if (changed('bossAria', Math.ceil(state.bossHp))) {
       el.bossGauge.setAttribute('aria-valuenow', String(Math.ceil(state.bossHp)));
     }
@@ -454,6 +482,8 @@ export function createHud({ arena }) {
     el.damageLayer.replaceChildren();
     el.callout.classList.remove('is-visible');
     clearTimeout(calloutTimer);
+    clearTimeout(techniqueTimer);
+    el.technique?.classList.remove('is-visible');
     document.body.dataset.danger = 'false';
     cache.delete('danger');
   }
@@ -493,6 +523,19 @@ export function createHud({ arena }) {
     },
     chargeLevelUp() {
       restartAnimation(el.charge, 'is-levelup');
+    },
+    /** 連技／秘傳奧義發動時，在畫面中央偏下閃過招式名稱。 */
+    technique({ name, secret = false }) {
+      if (!el.technique) return;
+      el.techniqueTag.textContent = secret ? '秘傳奧義' : '連技';
+      el.techniqueName.textContent = name;
+      el.technique.dataset.secret = String(secret);
+      restartAnimation(el.technique, 'is-visible');
+      clearTimeout(techniqueTimer);
+      techniqueTimer = setTimeout(() => el.technique.classList.remove('is-visible'), secret ? 1500 : 1100);
+    },
+    secretReady() {
+      if (el.secret) restartAnimation(el.secret, 'is-recharged');
     },
     lockOnChanged(active) {
       if (active) restartAnimation(el.reticle, 'is-locking');

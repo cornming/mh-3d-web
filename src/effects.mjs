@@ -8,17 +8,34 @@ export class ParticleManager {
     this.scene = scene;
     this.particles = [];
     this.shockwaves = [];
+    this.pillars = [];
     this.particlePool = [];
     this.shockwavePool = [];
+    this.pillarPool = [];
+    // 連技與秘傳奧義的火花顏色，依色碼共用材質
+    this.tintedSparkMats = new Map();
 
     // 預設火花與震波共用幾何／材質
     this.sparkGeo = new THREE.BoxGeometry(0.12, 0.12, 0.12);
     this.sparkMatYellow = new THREE.MeshBasicMaterial({ color: 0xfff200 });
     this.sparkMatRed = new THREE.MeshBasicMaterial({ color: 0xff3838 });
     this.shockwaveGeo = new THREE.RingGeometry(0.5, 1.2, 32);
+    this.pillarGeo = new THREE.CylinderGeometry(1, 1, 1, 20, 1, true);
+    this.pillarGeo.translate(0, 0.5, 0);
   }
 
-  spawnHitSparks(position, count = 16, isHeavy = false) {
+  sparkMaterial(isHeavy, color) {
+    if (color === null || color === undefined) return isHeavy ? this.sparkMatRed : this.sparkMatYellow;
+    let material = this.tintedSparkMats.get(color);
+    if (!material) {
+      material = new THREE.MeshBasicMaterial({ color });
+      this.tintedSparkMats.set(color, material);
+    }
+    return material;
+  }
+
+  spawnHitSparks(position, count = 16, isHeavy = false, color = null) {
+    const material = this.sparkMaterial(isHeavy, color);
     for (let i = 0; i < count; i++) {
       let item = this.particlePool.pop();
       if (!item) {
@@ -32,7 +49,7 @@ export class ParticleManager {
         };
       }
       const mesh = item.mesh;
-      mesh.material = isHeavy ? this.sparkMatRed : this.sparkMatYellow;
+      mesh.material = material;
       mesh.visible = true;
       mesh.position.copy(position);
       mesh.scale.setScalar(1);
@@ -81,6 +98,31 @@ export class ParticleManager {
     this.shockwaves.push(item);
   }
 
+  /** 落雷光柱：從天而降、迅速收細淡出的發光圓柱（天雷斬）。 */
+  spawnPillar(position, color = 0xbfe4ff) {
+    let item = this.pillarPool.pop();
+    if (!item) {
+      const material = new THREE.MeshBasicMaterial({
+        color,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      item = { mesh: new THREE.Mesh(this.pillarGeo, material), life: 0, maxLife: 0.55 };
+    }
+    item.mesh.material.color.setHex(color);
+    item.mesh.material.opacity = 0.9;
+    item.mesh.visible = true;
+    item.mesh.position.set(position.x, 0, position.z);
+    item.mesh.scale.set(1.8, 34, 1.8);
+    item.life = item.maxLife;
+    this.scene.add(item.mesh);
+    this.pillars.push(item);
+    this.spawnShockwave(position, 14, color);
+  }
+
   update(dt) {
     // 更新火花
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -115,6 +157,23 @@ export class ParticleManager {
       }
       sw.mesh.scale.setScalar(sw.radius);
       sw.mesh.material.opacity = Math.max(0, sw.opacity);
+    }
+
+    // 更新落雷光柱
+    for (let i = this.pillars.length - 1; i >= 0; i--) {
+      const pillar = this.pillars[i];
+      pillar.life -= dt;
+      if (pillar.life <= 0) {
+        this.scene.remove(pillar.mesh);
+        pillar.mesh.visible = false;
+        this.pillarPool.push(pillar);
+        this.pillars.splice(i, 1);
+        continue;
+      }
+      const ratio = pillar.life / pillar.maxLife;
+      const width = 0.25 + 1.6 * ratio * ratio;
+      pillar.mesh.scale.set(width, 34, width);
+      pillar.mesh.material.opacity = 0.9 * ratio;
     }
   }
 }

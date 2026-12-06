@@ -120,6 +120,11 @@ export function createTouchControls({ surface, isHunting, onAction, onActionEnd,
       if (stickPointer === null) restStick();
       else readRem();
     },
+    /** 某個動作鍵目前是否仍被按住（例如蓄力鍵）。 */
+    isHeld(action) {
+      const button = document.querySelector(`#touch-controls [data-action="${action}"]`);
+      return Boolean(button?.classList.contains('is-held'));
+    },
     reset() {
       releaseStick();
       lookPointer = null;

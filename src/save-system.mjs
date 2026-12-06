@@ -1,3 +1,5 @@
+import { getMonsterVariant, monsterMaxHpFor, normalizeHuntVariant, resolveCharmMods } from "./hunt-variants.mjs";
+
 export const SAVE_KEY = "mh3d-web-save-v1";
 export const STATS_KEY = "mh3d-web-stats-v1";
 export const RECORDS_KEY = "mh3d-web-records-v1";
@@ -33,7 +35,9 @@ export function normalizeQuestProgress(quest = {}) {
     maxHit: integer(quest?.maxHit, 0),
     timesHit: integer(quest?.timesHit, 0),
     potionsUsed: integer(quest?.potionsUsed, 0),
-    perfectDodges: integer(quest?.perfectDodges, 0)
+    perfectDodges: integer(quest?.perfectDodges, 0),
+    combosUsed: integer(quest?.combosUsed, 0),
+    secretsUsed: integer(quest?.secretsUsed, 0)
   };
 }
 
@@ -59,8 +63,11 @@ export function mergeHuntRecord(records, { elapsedSeconds, rank }) {
   return { records: next, isNewBestTime };
 }
 
-export function createSaveState({ player, monster, hunterPosition, monsterPosition, camera, stats = {}, weaponMode = "greatsword", quest = {} }) {
-  const monsterHp = finite(monster?.hp, 800);
+export function createSaveState({ player, monster, hunterPosition, monsterPosition, camera, stats = {}, weaponMode = "greatsword", quest = {}, variant = null }) {
+  const huntVariant = normalizeHuntVariant(variant);
+  const monsterMaxHp = monsterMaxHpFor(huntVariant);
+  const [firstRoar, secondRoar] = getMonsterVariant(huntVariant.monster).enrage;
+  const monsterHp = finite(monster?.hp, monsterMaxHp);
   return {
     version: SAVE_VERSION,
     savedAt: new Date().toISOString(),
@@ -81,8 +88,8 @@ export function createSaveState({ player, monster, hunterPosition, monsterPositi
       tailHp: finite(monster?.tailHp, 180),
       isHeadBroken: Boolean(monster?.isHeadBroken),
       isTailBroken: Boolean(monster?.isTailBroken),
-      hasRoared60: typeof monster?.hasRoared60 === "boolean" ? monster.hasRoared60 : monsterHp <= 800 * 0.65,
-      hasRoared25: typeof monster?.hasRoared25 === "boolean" ? monster.hasRoared25 : monsterHp <= 800 * 0.28,
+      hasRoared60: typeof monster?.hasRoared60 === "boolean" ? monster.hasRoared60 : monsterHp <= monsterMaxHp * firstRoar,
+      hasRoared25: typeof monster?.hasRoared25 === "boolean" ? monster.hasRoared25 : monsterHp <= monsterMaxHp * secondRoar,
       position: {
         x: finite(monsterPosition?.x, 0),
         y: finite(monsterPosition?.y, 0),
@@ -97,7 +104,8 @@ export function createSaveState({ player, monster, hunterPosition, monsterPositi
     equipment: {
       weaponMode: weaponMode === "dualblades" ? "dualblades" : "greatsword"
     },
-    quest: normalizeQuestProgress(quest)
+    quest: normalizeQuestProgress(quest),
+    variant: huntVariant
   };
 }
 
@@ -111,21 +119,27 @@ export function normalizeSaveState(value) {
     camera: value.camera,
     stats: value.stats,
     weaponMode: value.equipment?.weaponMode,
-    quest: value.quest
+    quest: value.quest,
+    variant: value.variant
   });
+  // 上限依這場狩獵的變異而定：護石可能提高體力與回復藥，魔物個體可能更耐打
+  const charm = resolveCharmMods(state.variant.charm);
+  const monsterVariant = getMonsterVariant(state.variant.monster);
+  const monsterMaxHp = monsterMaxHpFor(state.variant);
+  const [firstRoar, secondRoar] = monsterVariant.enrage;
   state.savedAt = typeof value.savedAt === "string" ? value.savedAt : state.savedAt;
-  state.player.hp = Math.min(100, Math.max(0, state.player.hp));
+  state.player.hp = Math.min(100 + charm.maxHp, Math.max(0, state.player.hp));
   state.player.stamina = Math.min(100, Math.max(0, state.player.stamina));
   state.player.sharpness = Math.min(100, Math.max(0, state.player.sharpness));
-  state.player.potions = Math.min(3, state.player.potions);
-  state.monster.hp = Math.min(800, Math.max(0, state.monster.hp));
-  state.monster.headHp = Math.min(200, Math.max(0, state.monster.headHp));
-  state.monster.tailHp = Math.min(180, Math.max(0, state.monster.tailHp));
+  state.player.potions = Math.min(3 + charm.potions, state.player.potions);
+  state.monster.hp = Math.min(monsterMaxHp, Math.max(0, state.monster.hp));
+  state.monster.headHp = Math.min(Math.round(200 * monsterVariant.partHp), Math.max(0, state.monster.headHp));
+  state.monster.tailHp = Math.min(Math.round(180 * monsterVariant.partHp), Math.max(0, state.monster.tailHp));
   if (typeof value.monster?.hasRoared60 !== "boolean") {
-    state.monster.hasRoared60 = state.monster.hp <= 800 * 0.65;
+    state.monster.hasRoared60 = state.monster.hp <= monsterMaxHp * firstRoar;
   }
   if (typeof value.monster?.hasRoared25 !== "boolean") {
-    state.monster.hasRoared25 = state.monster.hp <= 800 * 0.28;
+    state.monster.hasRoared25 = state.monster.hp <= monsterMaxHp * secondRoar;
   }
   state.camera.pitch = Math.min(1.2, Math.max(0.1, state.camera.pitch));
   return state;

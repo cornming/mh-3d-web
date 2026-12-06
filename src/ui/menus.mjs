@@ -1,4 +1,5 @@
 import { formatQuestClock } from '../game-rules.mjs';
+import { buildSequenceChips } from './sequence-chips.mjs';
 
 /* ==============================================================
    選單與畫面流程：載入、標題、任務看板、暫停、結算，以及
@@ -13,7 +14,12 @@ const LOADING_TIPS = [
   '切斷尾部之後，迴旋甩尾的範圍與威力都會減弱。',
   '大劍的蓄力重斬分為三段，蓄得越久威力越高，但也更容易被打斷。',
   '魔物受傷到一定程度會咆哮並陷入狂暴，動作變得更快，先拉開距離觀察。',
-  '耐力不足時無法翻滾或出招，別把耐力用到見底。'
+  '耐力不足時無法翻滾或出招，別把耐力用到見底。',
+  '翻滾結束後立刻按下斬擊，能接出各武器專屬的連技。',
+  '每次接任務，秘傳奧義的招式與輸入順序都會改變，出發前先記下來。',
+  '在魔物攻擊命中的瞬間翻滾，就是精準迴避；之後接重斬或斬擊能發動反擊連技。',
+  '飛撲前地面會亮出橘色落點，背棘齊射則會在著地處亮出紫色圓圈。',
+  '看不順眼這次的天候或個體？在任務看板按「重新抽選」就能換一組。'
 ];
 
 const WEAPON_LABELS = { greatsword: '大劍', dualblades: '雙劍' };
@@ -44,6 +50,20 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
     titleRecord: $('title-record'),
     pauseTime: $('pause-time'),
     pauseWeapon: $('pause-weapon'),
+    pauseMonster: $('pause-monster'),
+    pauseWeather: $('pause-weather'),
+    pauseCharm: $('pause-charm'),
+    pauseSecret: $('pause-secret'),
+    pauseSecretKeys: $('pause-secret-keys'),
+    questTarget: $('quest-target'),
+    intelWeather: $('intel-weather'),
+    intelWeatherNote: $('intel-weather-note'),
+    intelMonster: $('intel-monster'),
+    intelMonsterNote: $('intel-monster-note'),
+    intelSecretName: $('intel-secret-name'),
+    intelSecretKeys: $('intel-secret-keys'),
+    intelSecretNote: $('intel-secret-note'),
+    intelCharms: $('intel-charms'),
     pauseLoad: $('pause-load'),
     saveStatus: $('save-status'),
     settingsSaveNote: $('settings-save-note'),
@@ -61,6 +81,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
   };
 
   let weaponChoice = 'greatsword';
+  let charmChoice = null;
   let confirmResolver = null;
   /** 開啟中的對話框堆疊；最上層擁有鍵盤焦點。 */
   const dialogStack = [];
@@ -184,13 +205,19 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
     switch (command) {
       case 'new-hunt':
         audio.playUiConfirm();
+        // 先抽出這次的狩獵變異，再打開任務看板
+        onCommand('quest-open', {});
         closeScreen('title');
         openScreen('quest');
         break;
       case 'quest-back':
         audio.playUiBack();
+        onCommand('quest-back', {});
         closeScreen('quest');
         openScreen('title');
+        break;
+      case 'reroll':
+        onCommand('reroll', {});
         break;
       case 'controls':
       case 'settings':
@@ -210,7 +237,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
         break;
       case 'depart':
         audio.playUiConfirm();
-        onCommand('depart', { weapon: weaponChoice });
+        onCommand('depart', { weapon: weaponChoice, charm: charmChoice });
         break;
       default:
         if (source?.disabled) return;
@@ -232,6 +259,12 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
       setWeaponChoice(weaponCard.dataset.weaponChoice);
       return;
     }
+    const charmCard = event.target.closest?.('[data-charm-choice]');
+    if (charmCard) {
+      audio.playCharmSelect();
+      setCharmChoice(charmCard.dataset.charmChoice);
+      return;
+    }
     const option = event.target.closest?.('[data-setting-option]');
     if (option) {
       audio.playUiMove();
@@ -241,7 +274,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
 
   // 滑鼠移入與鍵盤移動焦點時給同一個輕微的提示音
   document.addEventListener('pointerover', (event) => {
-    const item = event.target.closest?.('.menu__item, .btn, .loadout__card');
+    const item = event.target.closest?.('.menu__item, .btn, .loadout__card, .charm, .dice');
     if (!item || item.disabled || item.contains(event.relatedTarget)) return;
     if (event.pointerType === 'mouse') audio.playUiMove();
   });
@@ -281,6 +314,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
         const step = key === 'ArrowRight' ? 1 : -1;
         const target = radios[(idx + step + radios.length) % radios.length];
         if (target.dataset.weaponChoice) setWeaponChoice(target.dataset.weaponChoice);
+        else if (target.dataset.charmChoice) setCharmChoice(target.dataset.charmChoice);
         else if (target.dataset.settingOption) updateSetting(target.dataset.settingOption, target.dataset.value);
         target.focus({ preventScroll: false });
         audio.playUiMove();
@@ -329,6 +363,60 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
       card.setAttribute('aria-checked', String(checked));
       card.tabIndex = checked ? 0 : -1;
     });
+  }
+
+  // ---------- 任務看板：狩獵情報與護石 ----------
+
+  function setCharmChoice(id) {
+    const cards = Array.from(el.intelCharms.querySelectorAll('[data-charm-choice]'));
+    if (!cards.some((card) => card.dataset.charmChoice === id)) return;
+    charmChoice = id;
+    cards.forEach((card) => {
+      const checked = card.dataset.charmChoice === charmChoice;
+      card.setAttribute('aria-checked', String(checked));
+      card.tabIndex = checked ? 0 : -1;
+    });
+    onCommand('charm', { charm: charmChoice });
+  }
+
+  function createCharmCard(charm) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'charm';
+    card.setAttribute('role', 'radio');
+    card.dataset.charmChoice = charm.id;
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('class', 'icon charm__icon');
+    icon.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-charm');
+    icon.appendChild(use);
+    const name = document.createElement('strong');
+    name.textContent = charm.name;
+    const effect = document.createElement('span');
+    effect.textContent = charm.effect;
+    card.append(icon, name, effect);
+    return card;
+  }
+
+  /** 顯示這次抽到的天候、個體、秘傳奧義與三個護石。 */
+  function setQuestIntel({ weather, monster, secret, charms, charm }) {
+    el.questTarget.textContent = monster.id === 'standard' ? '討伐　棘冠甲獸' : `討伐　棘冠甲獸（${monster.label}）`;
+    el.intelWeather.textContent = weather.label;
+    el.intelWeatherNote.textContent = weather.description;
+    el.intelMonster.textContent = monster.label;
+    el.intelMonsterNote.textContent = monster.description;
+    el.intelSecretName.textContent = secret.name;
+    const description = buildSequenceChips(el.intelSecretKeys, secret.sequence);
+    el.intelSecretKeys.setAttribute('aria-label', `輸入順序：${description}`);
+    el.intelSecretNote.textContent = secret.description;
+
+    const hadFocus = el.intelCharms.contains(document.activeElement);
+    el.intelCharms.querySelectorAll('[data-charm-choice]').forEach((card) => card.remove());
+    charms.forEach((item) => el.intelCharms.appendChild(createCharmCard(item)));
+    charmChoice = null;
+    setCharmChoice(charms.some((item) => item.id === charm) ? charm : charms[0]?.id);
+    if (hadFocus) el.intelCharms.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
   }
 
   // ---------- 設定 ----------
@@ -398,10 +486,18 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
     el.settingsSaveNote.textContent = hasSave ? saveSummary : '尚無存檔';
   }
 
-  function setPauseState({ remainingSeconds, weaponMode, hasSave }) {
+  function setPauseState({ remainingSeconds, weaponMode, hasSave, intel = null }) {
     el.pauseTime.textContent = formatQuestClock(remainingSeconds);
     el.pauseWeapon.textContent = WEAPON_LABELS[weaponMode] || WEAPON_LABELS.greatsword;
     el.pauseLoad.disabled = !hasSave;
+    if (intel) {
+      el.pauseMonster.textContent = intel.monster.label;
+      el.pauseWeather.textContent = intel.weather.label;
+      el.pauseCharm.textContent = intel.equippedCharm ? intel.equippedCharm.name : '未攜帶';
+      el.pauseSecret.textContent = intel.secret.name;
+      const description = buildSequenceChips(el.pauseSecretKeys, intel.secret.sequence);
+      el.pauseSecretKeys.setAttribute('aria-label', `輸入順序：${description}`);
+    }
   }
 
   function setSaveStatus(message) {
@@ -473,6 +569,7 @@ export function createMenus({ audio, settings, onCommand, onSettingsChange }) {
     setSaveStatus,
     showResult,
     setWeaponChoice,
+    setQuestIntel,
     syncSettingsForm
   };
 }

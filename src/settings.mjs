@@ -4,6 +4,8 @@ export const GRAPHICS_QUALITIES = Object.freeze(["low", "medium", "high"]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
   masterVolume: 0.8,
+  musicVolume: 0.7,
+  sfxVolume: 0.9,
   cameraSensitivity: 1,
   cameraShake: 1,
   hudScale: 1,
@@ -16,6 +18,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 const NUMBER_RANGES = Object.freeze({
   masterVolume: [0, 1],
+  musicVolume: [0, 1],
+  sfxVolume: [0, 1],
   cameraSensitivity: [0.4, 2],
   cameraShake: [0, 1],
   hudScale: [0.8, 1.2]
