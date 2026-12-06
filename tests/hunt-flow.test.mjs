@@ -9,6 +9,7 @@ import {
 import {
   createSaveState,
   mergeHuntRecord,
+  normalizeRecords,
   normalizeSaveState,
   readRecords,
   writeRecords
@@ -81,11 +82,32 @@ test("records only improve and report a new best time", () => {
   assert.equal(first.isNewBestTime, true);
   const slower = mergeHuntRecord(first.records, { elapsedSeconds: 260, rank: "S" });
   assert.equal(slower.isNewBestTime, false);
-  assert.deepEqual(slower.records, { bestTimeSeconds: 200, bestRank: "S" });
+  assert.equal(slower.records.bestTimeSeconds, 200);
+  assert.equal(slower.records.bestRank, "S");
+  assert.deepEqual(slower.records.species.thornback, { bestTimeSeconds: 200, bestRank: "S" });
   const storage = memoryStorage();
   assert.equal(writeRecords(storage, slower.records), true);
   assert.deepEqual(readRecords(storage), slower.records);
-  assert.deepEqual(readRecords(memoryStorage()), { bestTimeSeconds: null, bestRank: null });
+  const empty = readRecords(memoryStorage());
+  assert.equal(empty.bestTimeSeconds, null);
+  assert.equal(empty.bestRank, null);
+});
+
+test("each monster species keeps its own best time", () => {
+  const thornback = mergeHuntRecord({}, { elapsedSeconds: 300, rank: "A", species: "thornback" });
+  // 嵐翼龍的第一場勝利：即使比棘冠甲獸慢，也算刷新嵐翼龍自己的紀錄
+  const wyvern = mergeHuntRecord(thornback.records, { elapsedSeconds: 420, rank: "B", species: "wyvern" });
+  assert.equal(wyvern.isNewBestTime, true);
+  assert.equal(wyvern.records.bestTimeSeconds, 300);
+  assert.deepEqual(wyvern.records.species.wyvern, { bestTimeSeconds: 420, bestRank: "B" });
+  assert.deepEqual(wyvern.records.species.thornback, { bestTimeSeconds: 300, bestRank: "A" });
+  const faster = mergeHuntRecord(wyvern.records, { elapsedSeconds: 250, rank: "S", species: "burrower" });
+  assert.equal(faster.records.bestTimeSeconds, 250);
+  assert.equal(faster.records.bestRank, "S");
+  // 舊版只有一種魔物的紀錄，讀取後算在棘冠甲獸頭上
+  const legacy = normalizeRecords({ bestTimeSeconds: 210, bestRank: "A" });
+  assert.deepEqual(legacy.species.thornback, { bestTimeSeconds: 210, bestRank: "A" });
+  assert.deepEqual(legacy.species.wyvern, { bestTimeSeconds: null, bestRank: null });
 });
 
 test("settings reject non-numeric coercion and persist normalized values", () => {

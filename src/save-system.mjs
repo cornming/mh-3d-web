@@ -1,4 +1,5 @@
-import { getMonsterVariant, monsterMaxHpFor, normalizeHuntVariant, resolveCharmMods } from "./hunt-variants.mjs";
+import { getMonsterVariant, monsterMaxHpFor, normalizeHuntVariant, partMaxHpFor, resolveCharmMods } from "./hunt-variants.mjs";
+import { SPECIES } from "./monster-species.mjs";
 
 export const SAVE_KEY = "mh3d-web-save-v1";
 export const STATS_KEY = "mh3d-web-stats-v1";
@@ -37,28 +38,54 @@ export function normalizeQuestProgress(quest = {}) {
     potionsUsed: integer(quest?.potionsUsed, 0),
     perfectDodges: integer(quest?.perfectDodges, 0),
     combosUsed: integer(quest?.combosUsed, 0),
-    secretsUsed: integer(quest?.secretsUsed, 0)
+    secretsUsed: integer(quest?.secretsUsed, 0),
+    maxChain: integer(quest?.maxChain, 0),
+    aerialHits: integer(quest?.aerialHits, 0)
   };
 }
 
-/** 跨場次的最佳紀錄：最快討伐時間與最高評價。 */
-export function normalizeRecords(records = {}) {
-  const bestTime = finite(records?.bestTimeSeconds, NaN);
+function normalizeBest(value) {
+  const bestTime = finite(value?.bestTimeSeconds, NaN);
   return {
     bestTimeSeconds: Number.isFinite(bestTime) && bestTime > 0 ? bestTime : null,
-    bestRank: RANK_ORDER.includes(records?.bestRank) ? records.bestRank : null
+    bestRank: RANK_ORDER.includes(value?.bestRank) ? value.bestRank : null
   };
 }
 
-/** 以一場勝利的結果更新最佳紀錄，並回報這次是否刷新最快時間。 */
-export function mergeHuntRecord(records, { elapsedSeconds, rank }) {
+const betterRank = (a, b) => (RANK_ORDER.indexOf(a) > RANK_ORDER.indexOf(b) ? a : b);
+
+/**
+ * 跨場次的最佳紀錄：全部魔物合計的最快討伐時間與最高評價，以及每種魔物各自的紀錄。
+ * 舊版紀錄只有棘冠甲獸一種魔物，讀取時把它當成棘冠甲獸的紀錄。
+ */
+export function normalizeRecords(records = {}) {
+  const overall = normalizeBest(records);
+  const source = records && typeof records.species === "object" && records.species ? records.species : null;
+  const species = {};
+  SPECIES.forEach(({ id }) => {
+    species[id] = normalizeBest(source ? source[id] : (id === SPECIES[0].id ? overall : null));
+  });
+  return { ...overall, species };
+}
+
+/** 以一場勝利的結果更新最佳紀錄，並回報這次是否刷新這種魔物的最快時間。 */
+export function mergeHuntRecord(records, { elapsedSeconds, rank, species = SPECIES[0].id }) {
   const current = normalizeRecords(records);
+  const id = current.species[species] ? species : SPECIES[0].id;
   const time = finite(elapsedSeconds, NaN);
-  const isNewBestTime = Number.isFinite(time) && time > 0
-    && (current.bestTimeSeconds === null || time < current.bestTimeSeconds);
+  const valid = Number.isFinite(time) && time > 0;
+  const own = current.species[id];
+  const isNewBestTime = valid && (own.bestTimeSeconds === null || time < own.bestTimeSeconds);
   const next = {
-    bestTimeSeconds: isNewBestTime ? time : current.bestTimeSeconds,
-    bestRank: RANK_ORDER.indexOf(rank) > RANK_ORDER.indexOf(current.bestRank) ? rank : current.bestRank
+    bestTimeSeconds: valid && (current.bestTimeSeconds === null || time < current.bestTimeSeconds) ? time : current.bestTimeSeconds,
+    bestRank: betterRank(rank, current.bestRank),
+    species: {
+      ...current.species,
+      [id]: {
+        bestTimeSeconds: isNewBestTime ? time : own.bestTimeSeconds,
+        bestRank: betterRank(rank, own.bestRank)
+      }
+    }
   };
   return { records: next, isNewBestTime };
 }
@@ -84,8 +111,8 @@ export function createSaveState({ player, monster, hunterPosition, monsterPositi
     },
     monster: {
       hp: monsterHp,
-      headHp: finite(monster?.headHp, 200),
-      tailHp: finite(monster?.tailHp, 180),
+      headHp: finite(monster?.headHp, partMaxHpFor(huntVariant, "head")),
+      tailHp: finite(monster?.tailHp, partMaxHpFor(huntVariant, "tail")),
       isHeadBroken: Boolean(monster?.isHeadBroken),
       isTailBroken: Boolean(monster?.isTailBroken),
       hasRoared60: typeof monster?.hasRoared60 === "boolean" ? monster.hasRoared60 : monsterHp <= monsterMaxHp * firstRoar,
@@ -133,8 +160,8 @@ export function normalizeSaveState(value) {
   state.player.sharpness = Math.min(100, Math.max(0, state.player.sharpness));
   state.player.potions = Math.min(3 + charm.potions, state.player.potions);
   state.monster.hp = Math.min(monsterMaxHp, Math.max(0, state.monster.hp));
-  state.monster.headHp = Math.min(Math.round(200 * monsterVariant.partHp), Math.max(0, state.monster.headHp));
-  state.monster.tailHp = Math.min(Math.round(180 * monsterVariant.partHp), Math.max(0, state.monster.tailHp));
+  state.monster.headHp = Math.min(partMaxHpFor(state.variant, "head"), Math.max(0, state.monster.headHp));
+  state.monster.tailHp = Math.min(partMaxHpFor(state.variant, "tail"), Math.max(0, state.monster.tailHp));
   if (typeof value.monster?.hasRoared60 !== "boolean") {
     state.monster.hasRoared60 = state.monster.hp <= monsterMaxHp * firstRoar;
   }

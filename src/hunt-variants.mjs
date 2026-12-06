@@ -1,12 +1,15 @@
 import { generateSecret, getSecretTechnique, isValidSecretSequence } from './combat-moves.mjs';
+import { DEFAULT_SPECIES, getSpecies, isSpeciesId } from './monster-species.mjs';
 import { createRng, randomSeed, sampleDistinct } from './random.mjs';
 
 /* ==============================================================
    狩獵變異：每次接下任務都會隨機決定天候、魔物個體、秘傳奧義，
    並抽出三個護石讓獵人挑一個帶出門。全部由一個種子決定，存檔可重現。
+   討伐目標（魔物種類）由獵人在任務看板上選擇，不受種子影響。
    ============================================================== */
 
-export const BASE_MONSTER_HP = 800;
+/** 棘冠甲獸（標準個體）的體力；其他魔物種類各自的體力見 monster-species.mjs。 */
+export const BASE_MONSTER_HP = getSpecies(DEFAULT_SPECIES).hp;
 
 export const WEATHERS = Object.freeze([
   Object.freeze({ id: 'clear', label: '晴朗', description: '視野良好，陽光穿過樹梢。' }),
@@ -75,8 +78,8 @@ function pickMonster(random) {
   return MONSTER_VARIANTS[1 + Math.floor(random() * (MONSTER_VARIANTS.length - 1))];
 }
 
-/** 由種子產生一整組狩獵變異。 */
-export function createHuntVariant(seed = randomSeed()) {
+/** 由種子產生一整組狩獵變異；species 為討伐目標。 */
+export function createHuntVariant(seed = randomSeed(), species = DEFAULT_SPECIES) {
   const random = createRng(seed);
   const weather = WEATHERS[Math.floor(random() * WEATHERS.length)];
   const monster = pickMonster(random);
@@ -84,6 +87,7 @@ export function createHuntVariant(seed = randomSeed()) {
   const charmChoices = sampleDistinct(CHARMS, CHARM_CHOICES, random).map((charm) => charm.id);
   return {
     seed,
+    species: isSpeciesId(species) ? species : DEFAULT_SPECIES,
     weather: weather.id,
     monster: monster.id,
     secret: { id: secret.id, sequence: secret.sequence },
@@ -96,6 +100,7 @@ export function createHuntVariant(seed = randomSeed()) {
 export function defaultHuntVariant() {
   return {
     seed: 0,
+    species: DEFAULT_SPECIES,
     weather: 'clear',
     monster: 'standard',
     secret: { id: 'thunder', sequence: ['D', 'H', 'L'] },
@@ -109,6 +114,8 @@ export function normalizeHuntVariant(value) {
   const fallback = defaultHuntVariant();
   if (!value || typeof value !== 'object') return fallback;
   const seed = Number.isFinite(value.seed) ? Math.max(0, Math.floor(value.seed)) : 0;
+  // 舊存檔沒有魔物種類，一律視為棘冠甲獸
+  const species = isSpeciesId(value.species) ? value.species : fallback.species;
   const weather = findById(WEATHERS, value.weather) ? value.weather : fallback.weather;
   const monster = findById(MONSTER_VARIANTS, value.monster) ? value.monster : fallback.monster;
   const rawSecret = value.secret && typeof value.secret === 'object' ? value.secret : {};
@@ -121,6 +128,7 @@ export function normalizeHuntVariant(value) {
   const charm = getCharm(value.charm) ? value.charm : null;
   return {
     seed,
+    species,
     weather,
     monster,
     secret,
@@ -129,9 +137,15 @@ export function normalizeHuntVariant(value) {
   };
 }
 
-/** 依變異換算魔物的最大體力。 */
+/** 依魔物種類與個體換算魔物的最大體力。 */
 export function monsterMaxHpFor(variant) {
-  return Math.round(BASE_MONSTER_HP * getMonsterVariant(variant?.monster).hp);
+  return Math.round(getSpecies(variant?.species).hp * getMonsterVariant(variant?.monster).hp);
+}
+
+/** 依魔物種類與個體換算部位（head／tail）的耐久上限。 */
+export function partMaxHpFor(variant, part) {
+  const definition = getSpecies(variant?.species).parts[part];
+  return Math.round((definition ? definition.hp : 0) * getMonsterVariant(variant?.monster).partHp);
 }
 
 /** 合併護石效果，回傳完整的能力倍率表（沒有護石時全是預設值）。 */

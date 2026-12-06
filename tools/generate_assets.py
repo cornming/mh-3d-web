@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -292,6 +292,25 @@ def mesh_object(name, vertices, faces, mat, parent_obj=None, smooth=False):
     return obj
 
 
+def bone_between(name, start, end, radius, mat, parent_obj=None, vertices=8, tip=True):
+    """在兩點之間放一根圓錐（tip=True，尖端在 end）或圓柱，用來做翼骨、腿骨與爪。"""
+    a = Vector(start)
+    b = Vector(end)
+    direction = b - a
+    length = direction.length
+    if tip:
+        bpy.ops.mesh.primitive_cone_add(vertices=vertices, radius1=radius, radius2=0.03, depth=length, location=(a + b) / 2.0)
+    else:
+        bpy.ops.mesh.primitive_cylinder_add(vertices=vertices, radius=radius, depth=length, location=(a + b) / 2.0)
+    obj = bpy.context.object
+    obj.name = name
+    obj.rotation_euler = direction.to_track_quat("Z", "Y").to_euler()
+    finish(obj, mat, smooth=not tip)
+    if parent_obj:
+        parent(obj, parent_obj)
+    return obj
+
+
 def add_animation_cycle(obj, action_name, rotations=None, scales=None):
     """Attach a small reusable looping animation to one exported GLB node."""
     if not obj:
@@ -518,6 +537,160 @@ def create_monster():
     )
 
     export(OUTPUT / "monster.glb")
+
+
+def create_wyvern():
+    """嵐翼龍：雙足飛龍，展開雙翼可在獵場上空盤旋，頭冠雙角與尾刃可以破壞。"""
+    reset()
+    hide = material("Wyvern Hide", (0.035, 0.085, 0.105), roughness=0.72)
+    belly = material("Wyvern Belly", (0.36, 0.38, 0.3), roughness=0.66)
+    scale = material("Wyvern Scale", (0.05, 0.19, 0.22), roughness=0.4, metallic=0.08)
+    membrane = material("Wyvern Membrane", (0.045, 0.1, 0.15), roughness=0.84)
+    horn = material("Wyvern Horn", (0.72, 0.68, 0.56), roughness=0.48)
+    eye = material("Wyvern Eye", (0.95, 0.82, 0.18), roughness=0.2, emission=(0.95, 0.8, 0.12))
+
+    root = empty("MonsterRoot", (0.0, 0.0, 0.0))
+    uv_sphere("body", (0.0, 3.4, -0.2), (1.35, 1.15, 2.4), hide, root, segments=30, ring_count=18, surface_noise=0.04)
+    uv_sphere("chest", (0.0, 3.5, 1.35), (1.22, 1.08, 1.25), belly, root, segments=26, ring_count=16, surface_noise=0.03)
+    uv_sphere("back_scales", (0.0, 4.1, 0.2), (1.05, 0.5, 2.1), scale, root, segments=24, ring_count=14, surface_noise=0.03)
+    uv_sphere("neck_0", (0.0, 4.15, 2.55), (0.82, 0.76, 0.98), hide, root, segments=22, ring_count=14)
+    uv_sphere("neck_1", (0.0, 4.6, 3.42), (0.62, 0.6, 0.82), scale, root, segments=20, ring_count=12)
+    for index, z in enumerate((1.6, 0.75, -0.1, -0.95, -1.8)):
+        cone(f"dorsal_plate_{index}", (0.0, 4.55 - abs(index - 1) * 0.08, z), 0.22, 0.85 - index * 0.08, horn, root, rotation=(math.radians(-28), 0.0, 0.0), vertices=5)
+
+    for side in (-1, 1):
+        side_name = "l" if side < 0 else "r"
+        uv_sphere(f"thigh_{side_name}", (side * 1.05, 2.75, -0.35), (0.58, 0.9, 0.78), hide, root, segments=20, ring_count=12)
+        bone_between(f"shin_{side_name}", (side * 1.15, 2.2, -0.45), (side * 1.22, 0.95, -1.05), 0.3, scale, root, tip=False)
+        bone_between(f"ankle_{side_name}", (side * 1.22, 1.0, -1.05), (side * 1.2, 0.28, -0.35), 0.24, hide, root, tip=False)
+        for toe, spread in enumerate((-0.35, 0.0, 0.35)):
+            bone_between(
+                f"toe_{side_name}_{toe}",
+                (side * 1.2 + spread * 0.6, 0.25, -0.3),
+                (side * 1.2 + spread, 0.08, 0.55),
+                0.12, horn, root,
+            )
+
+        wing = empty(f"wing_{side_name}", (side * 1.0, 4.2, 0.95), root)
+        elbow = (side * 2.3, 0.4, 0.35)
+        wrist = (side * 3.7, 0.55, -0.05)
+        tips = [(side * 7.0, 0.25, -0.55), (side * 6.2, -0.05, -2.3), (side * 4.4, -0.3, -3.25)]
+        attach = (side * 0.6, -0.35, -2.7)
+        vertices = [(0.0, 0.0, 0.0), elbow, wrist, *tips, attach]
+        faces = [(0, 1, 2), (0, 2, 6), (2, 3, 4), (2, 4, 5), (2, 5, 6)]
+        mesh_object(f"wing_membrane_{side_name}", vertices, faces, membrane, wing)
+        bone_between(f"wing_arm_{side_name}", (0.0, 0.0, 0.0), elbow, 0.2, scale, wing, tip=False)
+        bone_between(f"wing_forearm_{side_name}", elbow, wrist, 0.16, scale, wing, tip=False)
+        for finger, point in enumerate(tips):
+            bone_between(f"wing_finger_{side_name}_{finger}", wrist, point, 0.11 - finger * 0.015, horn, wing)
+        bone_between(f"wing_thumb_{side_name}", wrist, (side * 3.95, 0.95, 0.55), 0.12, horn, wing)
+
+    head = empty("head", (0.0, 4.88, 4.35), root)
+    uv_sphere("skull", (0.0, 0.0, 0.0), (0.8, 0.64, 1.05), scale, head, segments=24, ring_count=16, surface_noise=0.025)
+    uv_sphere("snout", (0.0, -0.12, 1.05), (0.52, 0.4, 0.88), hide, head, segments=20, ring_count=12)
+    uv_sphere("jaw", (0.0, -0.46, 0.8), (0.48, 0.24, 0.82), belly, head, segments=20, ring_count=12)
+    for side in (-1, 1):
+        side_name = "l" if side < 0 else "r"
+        horn_root = empty(f"horn_{side_name}", (side * 0.4, 0.38, -0.35), head)
+        bone_between(f"horn_blade_{side_name}", (0.0, 0.0, 0.0), (side * 0.55, 0.9, -1.75), 0.2, horn, horn_root)
+        bone_between(f"horn_spur_{side_name}", (0.0, 0.0, 0.2), (side * 0.75, 0.25, -0.6), 0.1, horn, horn_root)
+        ico(f"eye_{side_name}", (side * 0.52, 0.12, 0.62), (0.14, 0.1, 0.08), eye, head)
+        for tooth in range(3):
+            cone(f"tooth_{side_name}_{tooth}", (side * (0.22 + tooth * 0.12), -0.32, 1.15 + tooth * 0.22), 0.05, 0.24, horn, head, rotation=(math.pi, 0.0, 0.0), vertices=5)
+    cone("head_fin", (0.0, 0.62, -0.1), 0.16, 0.7, horn, head, rotation=(math.radians(-50), 0.0, 0.0), vertices=5)
+
+    tail = empty("tail", (0.0, 3.35, -2.45), root)
+    for index in range(5):
+        radius = 0.68 - index * 0.11
+        uv_sphere(f"tail_segment_{index}", (0.0, -index * 0.13, -index * 1.25), (radius, radius * 0.9, 0.95), hide if index % 2 == 0 else scale, tail, segments=18, ring_count=12)
+        if index in (1, 2, 3):
+            cone(f"tail_plate_{index}", (0.0, radius * 0.85 - index * 0.13, -index * 1.25), 0.14, 0.55 - index * 0.06, horn, tail, rotation=(math.radians(-35), 0.0, 0.0), vertices=5)
+    tail_blade = empty("tail_blade", (0.0, -0.62, -6.05), tail)
+    bone_between("tail_blade_core", (0.0, 0.0, 0.55), (0.0, 0.05, -1.55), 0.34, horn, tail_blade)
+    for side in (-1, 1):
+        side_name = "l" if side < 0 else "r"
+        bone_between(f"tail_blade_wing_{side_name}", (0.0, 0.0, 0.2), (side * 0.85, 0.05, -0.9), 0.14, horn, tail_blade)
+
+    export(OUTPUT / "wyvern.glb")
+
+
+def create_burrower():
+    """岩鑽甲龍：背負層層岩甲的掘地甲龍，可鑽入地底移動，頭部的岩鑽與尾錘可以破壞。"""
+    reset()
+    hide = material("Burrower Hide", (0.15, 0.085, 0.045), roughness=0.82)
+    shell = material("Burrower Shell", (0.4, 0.26, 0.12), roughness=0.56, metallic=0.05)
+    band = material("Burrower Shell Band", (0.2, 0.12, 0.055), roughness=0.62)
+    claw = material("Burrower Claw", (0.68, 0.6, 0.46), roughness=0.44)
+    drill_mat = material("Burrower Drill", (0.5, 0.38, 0.22), roughness=0.32, metallic=0.25)
+    eye = material("Burrower Eye", (1.0, 0.42, 0.05), roughness=0.2, emission=(1.0, 0.38, 0.03))
+
+    root = empty("MonsterRoot", (0.0, 0.0, 0.0))
+    uv_sphere("body", (0.0, 2.05, -0.2), (2.2, 1.45, 3.2), hide, root, segments=30, ring_count=18, surface_noise=0.05)
+    for index in range(6):
+        offset = abs(index - 2.5)
+        z = 2.3 - index * 0.9
+        uv_sphere(
+            f"shell_band_{index}",
+            (0.0, 2.45 - offset * 0.1, z),
+            (2.45 - offset * 0.16, 1.4 - offset * 0.1, 0.92),
+            shell if index % 2 == 0 else band,
+            root, segments=28, ring_count=14, surface_noise=0.035,
+        )
+        for side in (-1, 0, 1):
+            cone(
+                f"shell_spike_{index}_{side + 1}",
+                (side * 0.95, (4.1 if side == 0 else 3.8) - offset * 0.2, z),
+                0.26, 0.9 - abs(side) * 0.2, claw, root,
+                rotation=(math.radians(-18), 0.0, math.radians(-side * 28)), vertices=5,
+            )
+
+    for side in (-1, 1):
+        side_name = "l" if side < 0 else "r"
+        uv_sphere(f"shoulder_{side_name}", (side * 1.85, 1.95, 1.75), (0.75, 0.8, 0.85), shell, root, segments=18, ring_count=12)
+        bone_between(f"front_leg_{side_name}", (side * 2.0, 1.6, 1.85), (side * 2.15, 0.45, 2.2), 0.45, hide, root, tip=False)
+        claw_root = empty(f"claw_{side_name}", (side * 2.15, 0.4, 2.35), root)
+        for index, spread in enumerate((-0.38, 0.0, 0.38)):
+            bone_between(f"dig_claw_{side_name}_{index}", (spread, 0.1, -0.1), (spread * 1.3, -0.3, 1.25), 0.2, claw, claw_root)
+        uv_sphere(f"haunch_{side_name}", (side * 1.75, 1.7, -2.1), (0.8, 0.85, 0.9), shell, root, segments=18, ring_count=12)
+        bone_between(f"hind_leg_{side_name}", (side * 1.85, 1.3, -2.1), (side * 2.0, 0.35, -1.9), 0.42, hide, root, tip=False)
+        for index, spread in enumerate((-0.3, 0.3)):
+            bone_between(f"hind_claw_{side_name}_{index}", (side * 2.0 + spread, 0.3, -1.85), (side * 2.0 + spread * 1.2, 0.08, -1.05), 0.14, claw, root)
+
+    head = empty("head", (0.0, 1.85, 3.55), root)
+    uv_sphere("skull", (0.0, 0.0, 0.0), (1.1, 0.82, 1.15), shell, head, segments=24, ring_count=16, surface_noise=0.03)
+    uv_sphere("jaw", (0.0, -0.5, 0.55), (0.92, 0.38, 0.9), hide, head, segments=20, ring_count=12)
+    cube("brow_plate", (0.0, 0.62, 0.25), (1.7, 0.22, 0.9), band, head, bevel=0.08, rotation=(math.radians(-12), 0.0, 0.0))
+    drill = empty("drill", (0.0, 0.15, 1.05), head)
+    for index, (radius, length, z) in enumerate(((0.75, 1.2, 0.4), (0.56, 1.2, 1.05), (0.36, 1.1, 1.7))):
+        bone_between(f"drill_tier_{index}", (0.0, 0.0, z - length / 2.0), (0.0, 0.0, z + length / 2.0), radius, drill_mat if index % 2 == 0 else claw, drill, vertices=7)
+    for index in range(4):
+        angle = index * math.pi / 2.0
+        start = (math.cos(angle) * 0.5, math.sin(angle) * 0.5, 0.05)
+        end = (math.cos(angle + 0.9) * 0.2, math.sin(angle + 0.9) * 0.2, 1.55)
+        bone_between(f"drill_ridge_{index}", start, end, 0.09, claw, drill, vertices=4)
+    for side in (-1, 1):
+        side_name = "l" if side < 0 else "r"
+        horn_root = empty(f"horn_{side_name}", (side * 0.82, 0.45, 0.0), head)
+        bone_between(f"side_horn_{side_name}", (0.0, 0.0, 0.0), (side * 0.7, 0.55, -0.9), 0.18, claw, horn_root)
+        ico(f"eye_{side_name}", (side * 0.72, 0.18, 0.72), (0.12, 0.09, 0.07), eye, head)
+
+    tail = empty("tail", (0.0, 1.85, -3.35), root)
+    for index in range(4):
+        radius = 0.85 - index * 0.13
+        uv_sphere(f"tail_segment_{index}", (0.0, -index * 0.12, -index * 0.95), (radius, radius * 0.85, 0.75), band if index % 2 == 0 else shell, tail, segments=18, ring_count=12)
+    club = empty("tail_club", (0.0, -0.45, -3.75), tail)
+    ico("tail_club_core", (0.0, 0.0, 0.0), (0.95, 0.78, 1.05), shell, club, surface_noise=0.04)
+    for index in range(6):
+        angle = index * math.tau / 6.0
+        direction = (math.cos(angle), math.sin(angle) * 0.85, -0.25)
+        bone_between(
+            f"tail_club_spike_{index}",
+            (direction[0] * 0.6, direction[1] * 0.6, direction[2]),
+            (direction[0] * 1.75, direction[1] * 1.55, direction[2] - 0.2),
+            0.26, claw, club, vertices=5,
+        )
+
+    export(OUTPUT / "burrower.glb")
 
 
 def create_environment():
@@ -762,11 +935,32 @@ def create_environment():
     export(OUTPUT / "hunting_ground.glb")
 
 
+BUILDERS = {
+    "hunter": create_hunter,
+    "monster": create_monster,
+    "wyvern": create_wyvern,
+    "burrower": create_burrower,
+    "hunting_ground": create_environment,
+}
+
+
+def requested_assets():
+    """可只重新產生部分模型：python generate_assets.py -- --only wyvern,burrower"""
+    args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
+    if "--only" in args:
+        index = args.index("--only")
+        names = [name.strip() for name in args[index + 1].split(",") if name.strip()] if index + 1 < len(args) else []
+        unknown = [name for name in names if name not in BUILDERS]
+        if unknown:
+            raise SystemExit(f"unknown asset(s): {', '.join(unknown)}; choose from {', '.join(BUILDERS)}")
+        return names
+    return list(BUILDERS)
+
+
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    create_hunter()
-    create_monster()
-    create_environment()
+    for name in requested_assets():
+        BUILDERS[name]()
     print(f"Generated assets in {OUTPUT}")
 
 

@@ -1,5 +1,6 @@
 import { formatQuestClock } from '../game-rules.mjs';
 import { buildSequenceChips } from './sequence-chips.mjs';
+import { chainTier } from '../aerial.mjs';
 
 /* ==============================================================
    狩獵中 HUD：只負責把遊戲狀態畫到 DOM 上，不持有任何遊戲規則。
@@ -12,8 +13,12 @@ const STATUS_ICONS = {
   enraged: '#i-rage',
   down: '#i-down',
   opening: '#i-opening',
-  alert: '#i-warning'
+  alert: '#i-warning',
+  air: '#i-wing',
+  under: '#i-burrow'
 };
+/** 連擊數的段位稱號：每 10 連擊換一種顏色與稱號。 */
+const CHAIN_LABELS = ['連擊', '連斬！', '疾風連斬', '無雙連斬'];
 const TOAST_ICONS = {
   info: '#i-scroll',
   target: '#i-target',
@@ -86,6 +91,16 @@ export function createHud({ arena }) {
     sharpnessText: $('sharpness-text'),
     buffFocus: $('buff-focus'),
     target: $('target'),
+    bossName: $('boss-name'),
+    objectiveName: $('quest-objective-name'),
+    partHeadIcon: $('part-head-icon'),
+    partHeadLabel: $('part-head-label'),
+    partTailIcon: $('part-tail-icon'),
+    partTailLabel: $('part-tail-label'),
+    chain: $('chain-counter'),
+    chainCount: $('chain-count'),
+    chainLabel: $('chain-label'),
+    chainTimer: $('chain-timer'),
     bossGauge: $('boss-gauge'),
     bossFill: $('boss-fill'),
     bossGhost: $('boss-ghost'),
@@ -268,7 +283,7 @@ export function createHud({ arena }) {
       el.bossGauge.setAttribute('aria-valuenow', String(Math.ceil(state.bossHp)));
     }
     setData(el.target, 'enraged', 'enraged', String(state.enraged));
-    if (changed('bossStatus', state.bossStatus)) {
+    if (changed('bossStatus', `${state.bossStatus}:${state.bossStatusText}`)) {
       el.bossStatus.dataset.state = state.bossStatus;
       if (state.bossStatus !== 'none') {
         el.bossStatusIcon.setAttribute('href', STATUS_ICONS[state.bossStatus] || STATUS_ICONS.alert);
@@ -277,6 +292,12 @@ export function createHud({ arena }) {
     }
     setData(el.partHead, 'headBroken', 'broken', String(state.headBroken));
     setData(el.partTail, 'tailBroken', 'broken', String(state.tailBroken));
+
+    // --- 連擊數：剩餘時間條 ---
+    if (state.chain) {
+      setData(el.chain, 'chainActive', 'active', String(state.chain.count > 1));
+      if (state.chain.count > 1) setVar(el.chainTimer, 'chainRemain', '--remain', state.chain.ratio.toFixed(2));
+    }
 
     // --- 任務計時 ---
     setText(el.questTime, 'questTime', formatQuestClock(state.remainingSeconds));
@@ -484,6 +505,9 @@ export function createHud({ arena }) {
     clearTimeout(calloutTimer);
     clearTimeout(techniqueTimer);
     el.technique?.classList.remove('is-visible');
+    el.chain.dataset.active = 'false';
+    el.chain.classList.remove('is-breaking', 'is-milestone', 'is-bumping');
+    cache.delete('chainActive');
     document.body.dataset.danger = 'false';
     cache.delete('danger');
   }
@@ -517,6 +541,32 @@ export function createHud({ arena }) {
     },
     weaponSwapped() {
       restartAnimation(el.emblem, 'is-swapped');
+    },
+    /** 換上這次的討伐目標：名稱與兩個可破壞部位的圖示、標籤。 */
+    setTarget({ name, parts }) {
+      el.bossName.textContent = name;
+      if (el.objectiveName) el.objectiveName.textContent = name;
+      [[parts.head, el.partHead, el.partHeadIcon, el.partHeadLabel], [parts.tail, el.partTail, el.partTailIcon, el.partTailLabel]]
+        .forEach(([part, container, icon, label]) => {
+          if (!part) return;
+          container.title = part.label;
+          label.textContent = part.label;
+          icon.setAttribute('href', `#${part.icon}`);
+        });
+    },
+    /** 命中時更新連擊數：數字彈跳、每 10 連擊有一次大型演出。 */
+    chain(count) {
+      const tier = chainTier(count);
+      el.chainCount.textContent = String(count);
+      el.chainLabel.textContent = CHAIN_LABELS[tier];
+      el.chain.dataset.tier = String(tier);
+      el.chain.classList.remove('is-breaking');
+      restartAnimation(el.chain, 'is-bumping');
+      if (count >= 10 && count % 10 === 0) restartAnimation(el.chain, 'is-milestone');
+    },
+    /** 連擊中斷（被擊中）：數字碎裂後淡出。 */
+    chainBroken() {
+      restartAnimation(el.chain, 'is-breaking');
     },
     partBroken(part) {
       restartAnimation(part === 'head' ? el.partHead : el.partTail, 'is-breaking');

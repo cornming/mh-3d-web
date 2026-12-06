@@ -113,6 +113,21 @@
     <symbol id="i-secret" viewBox="0 0 24 24">
       <path fill="currentColor" d="M13.6 1.8 5.5 13.2h5.2l-1.9 9 9.7-12.6h-5.6z"/>
     </symbol>
+    <symbol id="i-wing" viewBox="0 0 24 24">
+      <path fill="currentColor" d="M2.2 15.2C5.6 8.1 11.6 3.9 21.6 3c-2.1 1.7-3.4 3.6-4 5.6 1.5-.2 2.8 0 3.9.6-2.4.8-4.1 2.2-5.1 4 1.1.1 2 .5 2.8 1.1-3.3.4-6 1.7-8.2 3.9-.9-1.7-2.4-2.9-4.5-3.4-1.5-.3-2.9-.2-4.3.4z"/>
+    </symbol>
+    <symbol id="i-burrow" viewBox="0 0 24 24">
+      <path fill="currentColor" d="M1.8 21c1.7-4.7 5.5-7.4 10.2-7.4s8.5 2.7 10.2 7.4z"/>
+      <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M12 2.4v8.2M8.5 7.2 12 10.7l3.5-3.5"/>
+    </symbol>
+    <symbol id="i-drill" viewBox="0 0 24 24">
+      <path fill="currentColor" d="M21.4 2.6 12.6 19.3 4.7 11.4z"/>
+      <path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M7.9 16.1 3 21"/>
+      <path fill="none" stroke="#000" stroke-opacity=".35" stroke-width="1.2" d="M9.2 9.6l5.2 5.2M13.2 7.1l3.7 3.7"/>
+    </symbol>
+    <symbol id="i-jump" viewBox="0 0 24 24">
+      <path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="M5.5 11.5 12 5l6.5 6.5M5.5 18.5 12 12l6.5 6.5"/>
+    </symbol>
     <symbol id="i-sound" viewBox="0 0 24 24">
       <path fill="currentColor" d="M3.5 9.2h3.7l5.3-4.4v14.4l-5.3-4.4H3.5z"/>
       <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15.8 8.8a4.6 4.6 0 0 1 0 6.4M18.5 6a8.5 8.5 0 0 1 0 12"/>
@@ -175,10 +190,10 @@
         </div>
         <div class="target__foot">
           <span class="part" id="part-head" data-broken="false" title="頭角">
-            <svg class="icon"><use href="#i-horn"/></svg><span class="part__label">頭角</span>
+            <svg class="icon"><use id="part-head-icon" href="#i-horn"/></svg><span class="part__label" id="part-head-label">頭角</span>
           </span>
           <span class="part" id="part-tail" data-broken="false" title="尾部">
-            <svg class="icon"><use href="#i-tail"/></svg><span class="part__label">尾部</span>
+            <svg class="icon"><use id="part-tail-icon" href="#i-tail"/></svg><span class="part__label" id="part-tail-label">尾部</span>
           </span>
           <span class="status" id="boss-status" data-state="none" role="status" aria-live="polite">
             <svg class="icon"><use id="boss-status-icon" href="#i-rage"/></svg><span id="boss-status-text"></span>
@@ -196,7 +211,7 @@
             <svg class="icon"><use href="#i-pause"/></svg>
           </button>
         </div>
-        <div class="quest__objective"><span class="quest__tag">討伐</span><span>棘冠甲獸</span></div>
+        <div class="quest__objective"><span class="quest__tag">討伐</span><span id="quest-objective-name">棘冠甲獸</span></div>
         <div class="minimap" id="minimap" aria-hidden="true">
           <canvas id="minimap-canvas" width="240" height="240"></canvas>
           <span class="minimap__north" id="minimap-north">N</span>
@@ -216,6 +231,12 @@
       <strong class="technique__name" id="technique-name"></strong>
     </div>
 
+    <div class="chain" id="chain-counter" data-tier="0" aria-hidden="true">
+      <span class="chain__count" id="chain-count">0</span>
+      <span class="chain__label">HITS<small id="chain-label">連擊</small></span>
+      <span class="chain__timer"><i id="chain-timer"></i></span>
+    </div>
+
     <div class="action-strip" aria-hidden="true">
       <div class="combo" id="combo-gauge" data-step="0"><i></i><i></i><i></i></div>
       <div class="charge" id="charge-gauge" data-level="0">
@@ -229,8 +250,9 @@
         <ul class="hints__list" id="hints-list">
           <li><span class="keys"><kbd class="keycap">W</kbd><kbd class="keycap">A</kbd><kbd class="keycap">S</kbd><kbd class="keycap">D</kbd></span><span>移動</span></li>
           <li><span class="keys"><kbd class="keycap keycap--wide">Space</kbd></span><span>翻滾迴避</span></li>
-          <li><span class="keys"><kbd class="keycap">J</kbd><kbd class="keycap keycap--wide">左鍵</kbd></span><span>斬擊連段</span></li>
-          <li><span class="keys"><kbd class="keycap">K</kbd></span><span>按住蓄力・放開重斬</span></li>
+          <li><span class="keys"><kbd class="keycap">L</kbd></span><span>跳躍・空中再按二段跳</span></li>
+          <li><span class="keys"><kbd class="keycap">J</kbd><kbd class="keycap keycap--wide">左鍵</kbd></span><span>斬擊連段（空中：空中斬）</span></li>
+          <li><span class="keys"><kbd class="keycap">K</kbd></span><span>按住蓄力・放開重斬（空中：下落斬）</span></li>
           <li><span class="keys"><kbd class="keycap">F</kbd></span><span>鎖定目標</span></li>
           <li><span class="keys"><kbd class="keycap keycap--wide">右鍵</kbd></span><span>拖曳旋轉視角</span></li>
         </ul>
@@ -277,6 +299,7 @@
       <button class="pad__btn pad__btn--lock" type="button" data-action="lock" aria-pressed="false" aria-label="鎖定目標"><svg class="icon"><use href="#i-target"/></svg></button>
       <button class="pad__btn pad__btn--charge" type="button" data-action="charge" aria-label="按住蓄力，放開重斬"><svg class="icon"><use href="#i-charge"/></svg></button>
       <button class="pad__btn pad__btn--dodge" type="button" data-action="dodge" aria-label="翻滾迴避"><svg class="icon"><use href="#i-dodge"/></svg></button>
+      <button class="pad__btn pad__btn--jump" type="button" data-action="jump" aria-label="跳躍，空中再按一次二段跳"><svg class="icon"><use href="#i-jump"/></svg></button>
       <button class="pad__btn pad__btn--attack" type="button" data-action="light" aria-label="斬擊"><svg class="icon"><use href="#i-slash"/></svg></button>
     </div>
   </div>
@@ -324,13 +347,16 @@
       </header>
       <div class="quest-board">
         <div class="quest-board__brief">
+          <div class="species" role="radiogroup" aria-labelledby="species-legend" id="quest-species">
+            <span class="species__legend" id="species-legend">討伐目標</span>
+          </div>
           <dl class="facts">
             <div><dt>目標</dt><dd id="quest-target">討伐　棘冠甲獸</dd></div>
             <div><dt>獵場</dt><dd>蒼林・骸骨空地</dd></div>
             <div><dt>時限</dt><dd>15 分鐘</dd></div>
             <div><dt>失敗條件</dt><dd>體力耗盡／時間結束</dd></div>
           </dl>
-          <p class="sheet__note">盤踞在蒼林深處的大型甲獸，會以衝撞、迴旋甩尾、飛撲與背棘齊射驅逐入侵者；負傷後將發出震耳咆哮並陷入狂暴。頭角與尾部可以破壞，切斷尾部能削弱甩尾的範圍。</p>
+          <p class="sheet__note" id="quest-note">盤踞在蒼林深處的大型甲獸，會以衝撞、迴旋甩尾、飛撲與背棘齊射驅逐入侵者；負傷後將發出震耳咆哮並陷入狂暴。頭角與尾部可以破壞，切斷尾部能削弱甩尾的範圍。</p>
           <div class="loadout" role="radiogroup" aria-label="攜帶武器">
             <span class="loadout__legend">攜帶武器</span>
             <button class="loadout__card" type="button" role="radio" data-weapon-choice="greatsword" aria-checked="true">
@@ -392,7 +418,7 @@
       </nav>
       <aside class="pause__status" aria-label="任務狀態">
         <dl class="facts facts--dark">
-          <div><dt>任務</dt><dd>蒼林的棘冠</dd></div>
+          <div><dt>任務</dt><dd id="pause-quest">蒼林的棘冠</dd></div>
           <div><dt>剩餘時間</dt><dd id="pause-time">15:00</dd></div>
           <div><dt>武器</dt><dd id="pause-weapon">大劍</dd></div>
           <div><dt>個體</dt><dd id="pause-monster">標準個體</dd></div>
@@ -447,8 +473,9 @@
           <ul class="bindings">
             <li><span class="keys"><kbd class="keycap">W</kbd><kbd class="keycap">A</kbd><kbd class="keycap">S</kbd><kbd class="keycap">D</kbd></span><span>依鏡頭方向移動</span></li>
             <li><span class="keys"><kbd class="keycap keycap--wide">Space</kbd></span><span>翻滾迴避（有短暫無敵時間）</span></li>
-            <li><span class="keys"><kbd class="keycap">J</kbd><kbd class="keycap keycap--wide">左鍵</kbd></span><span>斬擊，連按可接續三段連斬</span></li>
-            <li><span class="keys"><kbd class="keycap">K</kbd></span><span>按住蓄力，放開施放重斬</span></li>
+            <li><span class="keys"><kbd class="keycap">L</kbd></span><span>跳躍；空中再按一次二段跳（起跳瞬間有短暫無敵）</span></li>
+            <li><span class="keys"><kbd class="keycap">J</kbd><kbd class="keycap keycap--wide">左鍵</kbd></span><span>斬擊，連按可接續三段連斬；空中可連續三段空中斬</span></li>
+            <li><span class="keys"><kbd class="keycap">K</kbd></span><span>按住蓄力，放開施放重斬；空中按下為下落斬</span></li>
             <li><span class="keys"><kbd class="keycap">E</kbd></span><span>飲用回復藥</span></li>
             <li><span class="keys"><kbd class="keycap">R</kbd></span><span>使用砥石，回復斬味</span></li>
             <li><span class="keys"><kbd class="keycap">1</kbd><kbd class="keycap">2</kbd></span><span>切換大劍／雙劍</span></li>
@@ -466,11 +493,15 @@
             <li><span class="keys"><svg class="icon"><use href="#i-slash"/></svg></span><span>斬擊連段</span></li>
             <li><span class="keys"><svg class="icon"><use href="#i-charge"/></svg></span><span>按住蓄力，放開重斬</span></li>
             <li><span class="keys"><svg class="icon"><use href="#i-dodge"/></svg></span><span>翻滾迴避</span></li>
+            <li><span class="keys"><svg class="icon"><use href="#i-jump"/></svg></span><span>跳躍・空中再按二段跳</span></li>
             <li><span class="keys"><svg class="icon"><use href="#i-target"/></svg></span><span>鎖定目標</span></li>
           </ul>
           <h3>狩獵要點</h3>
           <ul class="notes">
             <li>魔物出招前身體會閃爍，腳下會出現預警圈；飛撲會在落點、背棘會在著地處亮出圓圈。</li>
+            <li>嵐翼龍飛在空中時，只有跳起來的空中斬擊與下落斬打得到；累積傷害可以把牠打落。</li>
+            <li>岩鑽甲龍鑽進地底後，用下落斬砸向地面隆起的土丘，就能把牠震出來。</li>
+            <li>連續命中而不被擊中會累積連擊數，每 10 連擊有額外的演出。</li>
             <li>攻擊頭部能造成更高傷害；持續攻擊可使魔物倒地。</li>
             <li>斬味下降會降低傷害，記得找空檔磨刀。</li>
           </ul>

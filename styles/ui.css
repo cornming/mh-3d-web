@@ -853,6 +853,14 @@ body[data-phase="hunting"] .hints__toggle {
   color: #b5e07a;
 }
 
+.status[data-state="air"] {
+  color: #9fe3e0;
+}
+
+.status[data-state="under"] {
+  color: #e0b06a;
+}
+
 .status[data-state="alert"] {
   color: #ffd866;
   animation: status-pulse 0.32s ease-in-out infinite;
@@ -1781,6 +1789,21 @@ body[data-hints="false"] .hints {
   color: #ff9a52;
 }
 
+.threat[data-kind="dive"],
+.threat[data-kind="gust"],
+.threat[data-kind="orb"] {
+  color: #8ff0e6;
+  filter: drop-shadow(0 0 0.5rem rgba(60, 200, 190, 0.95));
+}
+
+.threat[data-kind="erupt"],
+.threat[data-kind="rocks"],
+.threat[data-kind="roll"],
+.threat[data-kind="drill"] {
+  color: #ffbe5c;
+  filter: drop-shadow(0 0 0.5rem rgba(230, 140, 40, 0.95));
+}
+
 .threat[data-kind="volley"] {
   color: #d29bff;
   filter: drop-shadow(0 0 0.5rem rgba(178, 108, 255, 0.95));
@@ -1912,7 +1935,7 @@ body[data-input="touch"][data-phase="hunting"] #touch-controls {
   position: absolute;
   right: max(1.4rem, env(safe-area-inset-right));
   bottom: max(1.6rem, env(safe-area-inset-bottom));
-  width: 13.5rem;
+  width: 14.4rem;
   height: 12.5rem;
 }
 
@@ -1960,6 +1983,7 @@ body[data-input="touch"][data-phase="hunting"] #touch-controls {
 .pad__btn--dodge { right: 7rem; bottom: 0.2rem; }
 .pad__btn--charge { right: 5.4rem; bottom: 5.4rem; color: #ffb877; }
 .pad__btn--lock { right: 0.4rem; bottom: 7.2rem; }
+.pad__btn--jump { right: 10rem; bottom: 4.9rem; color: #bfe4ff; }
 
 .pad__btn--lock[aria-pressed="true"] {
   border-color: #ff8259;
@@ -3741,7 +3765,7 @@ body[data-input="touch"] .action-strip {
   .pad {
     right: max(1rem, env(safe-area-inset-right));
     bottom: max(1rem, env(safe-area-inset-bottom));
-    width: 11.4rem;
+    width: 12.2rem;
     height: 10.6rem;
   }
 
@@ -3768,6 +3792,7 @@ body[data-input="touch"] .action-strip {
   .pad__btn--dodge { right: 5.9rem; bottom: 0.15rem; }
   .pad__btn--charge { right: 4.5rem; bottom: 4.5rem; }
   .pad__btn--lock { right: 0.3rem; bottom: 6rem; }
+  .pad__btn--jump { right: 8.4rem; bottom: 4.1rem; }
 
   body[data-input="touch"] .hud__bottom {
     bottom: calc(max(1rem, env(safe-area-inset-bottom)) + 11.2rem);
@@ -3815,4 +3840,216 @@ body[data-input="touch"] .action-strip {
     animation-name: dmg-float-reduced;
     animation-duration: 0.95s !important;
   }
+}
+
+/* ---------- 連擊數（畫面右側中段） ---------- */
+
+.chain {
+  --chain-color: #fff3d2;
+  --chain-glow: rgba(255, 190, 90, 0.75);
+  position: absolute;
+  right: max(4.5%, 2.4rem);
+  top: 44%;
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: end;
+  column-gap: 0.4rem;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: 100% 50%;
+  transition: opacity 0.35s ease;
+}
+
+.chain[data-active="true"] {
+  opacity: 1;
+}
+
+.chain[data-tier="1"] { --chain-color: #ffd36b; --chain-glow: rgba(255, 170, 40, 0.9); }
+.chain[data-tier="2"] { --chain-color: #ff8a5c; --chain-glow: rgba(255, 90, 50, 0.95); }
+.chain[data-tier="3"] { --chain-color: #bfe4ff; --chain-glow: rgba(110, 180, 255, 1); }
+
+.chain__count {
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 3.4rem;
+  line-height: 0.9;
+  font-style: italic;
+  letter-spacing: -0.02em;
+  color: var(--chain-color);
+  text-shadow: 0 0 0.9rem var(--chain-glow), 0 3px 0 rgba(0, 0, 0, 0.75), 0 0 2px #000;
+  font-variant-numeric: tabular-nums;
+}
+
+.chain__label {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0.3rem;
+  font-family: 'Cinzel', serif;
+  font-weight: 800;
+  font-size: 0.95rem;
+  letter-spacing: 0.18em;
+  color: var(--chain-color);
+  text-shadow: 0 2px 2px rgba(0, 0, 0, 0.85);
+}
+
+.chain__label small {
+  font-family: var(--font-display);
+  font-size: 0.72rem;
+  letter-spacing: 0.3em;
+  color: var(--c-bone);
+}
+
+.chain__timer {
+  grid-column: 1 / -1;
+  height: 0.22rem;
+  margin-top: 0.35rem;
+  background: rgba(10, 8, 5, 0.6);
+  overflow: hidden;
+}
+
+.chain__timer i {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: linear-gradient(90deg, var(--chain-glow), var(--chain-color));
+  transform-origin: 0 50%;
+  transform: scaleX(var(--remain, 1));
+}
+
+.chain.is-bumping .chain__count {
+  animation: chain-bump 0.26s var(--ease-out) both;
+}
+
+.chain.is-milestone {
+  animation: chain-milestone 0.75s var(--ease-out) both;
+}
+
+.chain.is-milestone::before {
+  content: '';
+  position: absolute;
+  inset: -1.6rem -2.2rem;
+  border: 2px solid var(--chain-color);
+  border-radius: 50%;
+  box-shadow: 0 0 1.4rem var(--chain-glow), inset 0 0 1.2rem var(--chain-glow);
+  animation: chain-ring 0.7s ease-out both;
+}
+
+.chain.is-breaking {
+  animation: chain-break 0.6s ease-in both;
+}
+
+@keyframes chain-bump {
+  0% { scale: 1.55; translate: -0.3rem 0; filter: brightness(2); }
+  55% { scale: 0.94; }
+  100% { scale: 1; translate: 0 0; filter: none; }
+}
+
+@keyframes chain-milestone {
+  0% { scale: 1; }
+  18% { scale: 1.45; rotate: -4deg; }
+  45% { scale: 0.96; rotate: 1deg; }
+  100% { scale: 1; rotate: 0deg; }
+}
+
+@keyframes chain-ring {
+  0% { opacity: 1; scale: 0.4; }
+  100% { opacity: 0; scale: 1.6; }
+}
+
+@keyframes chain-break {
+  0% { opacity: 1; filter: none; }
+  20% { opacity: 1; translate: 0.4rem 0; filter: grayscale(1) brightness(0.8); }
+  40% { translate: -0.3rem 0; }
+  100% { opacity: 0; translate: 0 1.2rem; filter: grayscale(1) blur(2px); }
+}
+
+@media (max-width: 760px) {
+  .chain { top: 30%; right: 1rem; }
+  .chain__count { font-size: 2.5rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chain.is-bumping .chain__count,
+  .chain.is-milestone,
+  .chain.is-milestone::before {
+    animation: none;
+  }
+}
+
+/* ---------- 任務看板：討伐目標 ---------- */
+
+.species {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.55rem;
+  margin-bottom: 1rem;
+}
+
+.species__legend {
+  grid-column: 1 / -1;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  color: var(--c-parch-ink-dim);
+}
+
+.species__card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 0.55rem;
+  align-items: center;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid rgba(42, 31, 18, 0.5);
+  border-radius: 2px;
+  background: rgba(255, 250, 232, 0.28);
+  color: var(--c-parch-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s, box-shadow 0.2s;
+}
+
+.species__icon {
+  grid-row: 1 / span 2;
+  width: 1.9rem;
+  height: 1.9rem;
+  color: #5b4526;
+}
+
+.species__card strong {
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 0.98rem;
+  letter-spacing: 0.12em;
+  white-space: nowrap;
+}
+
+.species__kind {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  color: var(--c-parch-ink-dim);
+}
+
+.species__card:hover,
+.species__card:focus-visible {
+  background: rgba(255, 250, 232, 0.55);
+  outline: none;
+}
+
+.species__card[aria-checked="true"] {
+  border-color: #7a2a17;
+  background: rgba(255, 250, 232, 0.72);
+  box-shadow: inset 0 0 0 1px #7a2a17, 0 0.3rem 0.8rem rgba(60, 36, 12, 0.3);
+}
+
+.species__card[aria-checked="true"] .species__icon {
+  color: #7a2a17;
+}
+
+.species__card[data-kind="flying"][aria-checked="true"] .species__icon { color: #1f6f78; }
+.species__card[data-kind="burrow"][aria-checked="true"] .species__icon { color: #8a5418; }
+
+@media (max-width: 560px) {
+  .species { grid-template-columns: 1fr; }
 }

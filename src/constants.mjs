@@ -27,6 +27,8 @@ export const assetUrl = (name) => `${new URL(`../assets/models/${name}.glb`, imp
 export const ASSET_METADATA = Object.freeze({
   hunter: Object.freeze({ label: '獵人', bytes: 836000 }),
   monster: Object.freeze({ label: GAME.monsterName, bytes: 643000 }),
+  wyvern: Object.freeze({ label: '嵐翼龍', bytes: 529000 }),
+  burrower: Object.freeze({ label: '岩鑽甲龍', bytes: 588000 }),
   hunting_ground: Object.freeze({ label: '獵場', bytes: 1560000 })
 });
 
@@ -92,6 +94,30 @@ export const BOSS_STATUS = Object.freeze({
   leap: Object.freeze(['alert', '飛撲']),
   telegraph_volley: Object.freeze(['alert', '棘刺']),
   volley: Object.freeze(['alert', '棘刺']),
+  // 嵐翼龍
+  telegraph_bite: Object.freeze(['alert', '撕咬']),
+  bite: Object.freeze(['alert', '撕咬']),
+  takeoff: Object.freeze(['air', '起飛']),
+  hover: Object.freeze(['air', '飛行']),
+  telegraph_dive: Object.freeze(['alert', '俯衝']),
+  dive: Object.freeze(['alert', '俯衝']),
+  telegraph_gust: Object.freeze(['alert', '風壓']),
+  gust: Object.freeze(['alert', '風壓']),
+  telegraph_orb: Object.freeze(['alert', '風彈']),
+  orb: Object.freeze(['alert', '風彈']),
+  landing: Object.freeze(['air', '降落']),
+  fall: Object.freeze(['down', '墜落']),
+  // 岩鑽甲龍
+  telegraph_drill: Object.freeze(['alert', '岩鑽']),
+  drill: Object.freeze(['alert', '岩鑽']),
+  telegraph_roll: Object.freeze(['alert', '滾動']),
+  roll: Object.freeze(['alert', '滾動']),
+  telegraph_rocks: Object.freeze(['alert', '岩刺']),
+  rocks: Object.freeze(['alert', '岩刺']),
+  dig: Object.freeze(['under', '鑽地']),
+  underground: Object.freeze(['under', '潛地']),
+  telegraph_erupt: Object.freeze(['alert', '破土']),
+  erupt: Object.freeze(['alert', '破土']),
   cooldown: Object.freeze(['opening', '破綻']),
   stagger: Object.freeze(['down', '倒地'])
 });

@@ -123,7 +123,10 @@ test("save system tolerates corrupted JSON and wrong-version payloads", () => {
   storage.setItem(STATS_KEY, "null");
   assert.equal(readSave(storage), null);
   assert.deepEqual(readStats(storage), { hunts: 0, victories: 0, defeats: 0 });
-  assert.deepEqual(readRecords(storage), { bestTimeSeconds: null, bestRank: null });
+  const empty = readRecords(storage);
+  assert.equal(empty.bestTimeSeconds, null);
+  assert.equal(empty.bestRank, null);
+  Object.values(empty.species).forEach((best) => assert.deepEqual(best, { bestTimeSeconds: null, bestRank: null }));
   assert.equal(normalizeSaveState({ version: 999 }), null);
   assert.equal(normalizeSaveState(null), null);
 });
